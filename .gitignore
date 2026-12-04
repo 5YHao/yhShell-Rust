@@ -1,0 +1,8 @@
+/target/
+/.tools/
+/dist/
+/.testhome/
+/.shots/
+*.log
+**/node_modules/
+**/__pycache__/

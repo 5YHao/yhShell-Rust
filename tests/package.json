@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {"test": "node ui_mock.mjs && node test_terminal_highlight.mjs && node test_keyboard_ui.mjs && node test_host_auth_ui.mjs && node test_updates_ui.mjs"},
+  "devDependencies": {"puppeteer-core": "^24.0.0", "zmodem.js": "^0.1.10"}
+}
