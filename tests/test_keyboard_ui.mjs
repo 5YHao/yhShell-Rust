@@ -174,6 +174,60 @@ try {
   await page.keyboard.press('c');
   await page.keyboard.up('Control');
   assert.deepEqual(await writes(), ['\x03']);
+
+  const healthyId = await page.evaluate(() => {
+    const api = window.pywebview.api;
+    const poll = api.poll;
+    const close = api.close_session;
+    let failed;
+    let attempts = 0;
+    api.connect = async () => {
+      if (++attempts === 1) return { ok: false, error: '请求失败' };
+      failed = { id: 'failed', status: 'connecting', name: '失败主机', host: 'localhost', port: 22, username: 'user' };
+      return { ok: true, session: { ...failed } };
+    };
+    api.poll = async () => {
+      const res = await poll();
+      if (failed) res.sessions = [...res.sessions, { ...failed }];
+      return res;
+    };
+    api.reconnect_session = async (id) => {
+      if (id !== failed?.id) return { ok: false, error: '会话不匹配' };
+      failed.status = 'connecting';
+      return { ok: true, session: { ...failed } };
+    };
+    api.close_session = async (id) => {
+      if (id === failed?.id) failed = null;
+      return close(id);
+    };
+    window.failMockConnection = (error) => Object.assign(failed, { status: 'error', error });
+    return window.__yhState.activeId;
+  });
+  const waitForError = (text) => page.waitForFunction(message => {
+    const modal = document.querySelector('#connection-error-modal');
+    return !modal.classList.contains('hidden') && modal.textContent.includes(message);
+  }, {}, text);
+  await page.click('#side-nav [data-view="hosts"]');
+  await page.click('#host-cards .host-card [data-act="connect"]');
+  await waitForError('请求失败');
+  await page.click('#connection-error-cancel');
+  assert.equal(await page.evaluate(() => window.__yhState.sessions.size), 1);
+  await page.click('#host-cards .host-card [data-act="connect"]');
+  await page.waitForSelector('#tabs [data-gid="failed"]');
+  await page.evaluate(() => window.failMockConnection('首次超时'));
+  await waitForError('首次超时');
+  await page.click('#connection-error-retry');
+  await page.waitForFunction(() => window.__yhState.sessions.get('failed')?.status === 'connecting');
+  assert.equal(await visible('connection-error-modal'), false);
+  assert.equal(await page.evaluate(() => window.__yhState.sessions.size), 2);
+  await page.evaluate(() => window.failMockConnection('再次超时'));
+  await waitForError('再次超时');
+  assert.equal(await page.$('#toasts .toast.error'), null);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !window.__yhState.sessions.has('failed'));
+  assert.equal(await page.$('#tabs [data-gid="failed"]'), null);
+  assert.deepEqual(await page.evaluate(() => [...window.__yhState.sessions.keys()]), [healthyId]);
+  assert.equal(await visible('confirm-modal'), false);
   assert.deepEqual(await page.evaluate(() => window.__yhErrors), []);
   console.log('PASS keyboard UI: single shortcut/native/context-menu paste, confirmation isolation, cancel/escape, focus containment/restoration, modal shortcuts, nested dialogs, palette and shell Ctrl+C');
 } finally {

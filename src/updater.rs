@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-const REPO: &str = "5YHao/yhShell";
+const REPO: &str = "5YHao/yhShell-Rust";
 pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -192,13 +192,13 @@ mod tests {
     #[test]
     fn release_url_boundary() {
         assert!(valid_release_url(
-            "https://github.com/5YHao/yhShell/releases/tag/v1.2.3"
+            "https://github.com/5YHao/yhShell-Rust/releases/tag/v1.2.3"
         ));
         for s in [
-            "https://github.com.evil/5YHao/yhShell/releases/tag/v1",
-            "https://user@github.com/5YHao/yhShell/releases/tag/v1",
-            "https://github.com/5YHao/yhShell/releases/tag/%2e%2e",
-            "https://github.com/5YHao/yhShell/releases/tag/v1?x=1",
+            "https://github.com.evil/5YHao/yhShell-Rust/releases/tag/v1",
+            "https://user@github.com/5YHao/yhShell-Rust/releases/tag/v1",
+            "https://github.com/5YHao/yhShell-Rust/releases/tag/%2e%2e",
+            "https://github.com/5YHao/yhShell-Rust/releases/tag/v1?x=1",
         ] {
             assert!(!valid_release_url(s));
         }

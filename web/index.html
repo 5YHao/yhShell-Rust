@@ -3,21 +3,44 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>yhShell Rust</title>
+<title>yhShell-Rust</title>
 <script src="js/rust-bridge.js"></script>
 <link rel="icon" type="image/png" href="assets/Shell.png">
 <link rel="stylesheet" href="vendor/xterm.css">
 <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
-<div id="app" data-theme="dark">
+<section id="startup-lock" aria-labelledby="startup-title">
+  <header class="startup-caption">
+    <button type="button" class="tb-btn" id="startup-minimize" aria-label="最小化" title="最小化">−</button>
+    <button type="button" class="tb-btn tb-close" id="startup-close" aria-label="关闭" title="关闭">×</button>
+  </header>
+  <div class="startup-card">
+    <img src="assets/Shell.png" alt="" width="48" height="48" draggable="false">
+    <p class="startup-brand">yhShell-Rust</p>
+    <h1 id="startup-title">正在启动</h1>
+    <p id="startup-description" class="muted">正在检查应用密码状态…</p>
+    <form id="startup-form" hidden>
+      <label for="startup-password">应用密码</label>
+      <input id="startup-password" type="password" autocomplete="current-password" maxlength="512" required>
+      <div id="startup-confirmation-field" hidden>
+        <label for="startup-confirmation">确认应用密码</label>
+        <input id="startup-confirmation" type="password" autocomplete="new-password" maxlength="512" disabled>
+      </div>
+      <button type="submit" class="btn primary" id="startup-submit">解锁</button>
+    </form>
+    <p id="startup-error" role="alert"></p>
+    <button type="button" class="btn ghost" id="startup-retry" hidden>重试</button>
+  </div>
+</section>
+<div id="app" data-theme="dark" hidden inert>
 
   <!-- 自定义标题栏：窗口是无边框的，最小化 / 最大化 / 关闭由前端绘制 -->
   <header id="titlebar">
     <div class="tb-brand">
       <img class="tb-logo" src="assets/Shell.png" alt="" aria-hidden="true" draggable="false">
       <div class="tb-name">
-        <strong>yhShell</strong>
+        <strong>yhShell-Rust</strong>
         <span>SSH · AI Agent</span>
       </div>
     </div>
@@ -85,7 +108,7 @@
 
     <div class="side-foot">
       <button class="side-link" id="btn-settings">
-        <svg viewBox="0 0 16 16"><path d="M8 10.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z" stroke="currentColor" stroke-width="1.3"/><path d="M13.1 9.9c.1-.6.1-1.2 0-1.8l1.2-.9-1.2-2-1.5.5a5 5 0 0 0-1.5-.9l-.2-1.6h-2.3l-.2 1.6c-.6.2-1.1.5-1.5.9l-1.5-.5-1.2 2 1.2.9c-.1.6-.1 1.2 0 1.8l-1.2.9 1.2 2 1.5-.5c.4.4.9.7 1.5.9l.2 1.6h2.3l.2-1.6c.6-.2 1.1-.5 1.5-.9l1.5.5 1.2-2-1.2-.9Z" stroke="currentColor" stroke-width="1.1" fill="none"/></svg>
+        <svg viewBox="0 0 16 16" fill="none"><path d="M8 10.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z" stroke="currentColor" stroke-width="1.3"/><g transform="translate(-0.75 -1)"><path d="M13.1 9.9c.1-.6.1-1.2 0-1.8l1.2-.9-1.2-2-1.5.5a5 5 0 0 0-1.5-.9l-.2-1.6h-2.3l-.2 1.6c-.6.2-1.1.5-1.5.9l-1.5-.5-1.2 2 1.2.9c-.1.6-.1 1.2 0 1.8l-1.2.9 1.2 2 1.5-.5c.4.4.9.7 1.5.9l.2 1.6h2.3l.2-1.6c.6-.2 1.1-.5 1.5-.9l1.5.5 1.2-2-1.2-.9Z" stroke="currentColor" stroke-width="1.1"/></g></svg>
         设置
       </button>
       <span class="version-tag">v0.1.0</span>
@@ -110,7 +133,7 @@
         <section class="terminal-area" id="terminal-area">
           <div class="welcome" id="welcome">
             <div class="welcome-inner">
-              <img class="welcome-logo" src="assets/Shell.png" alt="yhShell" draggable="false">
+              <img class="welcome-logo" src="assets/Shell.png" alt="yhShell-Rust" draggable="false">
               <h2>连接一台服务器，开始工作</h2>
               <p>交互式终端、会话管理与 AI 助手，一个窗口搞定。</p>
               <div class="welcome-actions">
@@ -192,8 +215,11 @@
               <button class="icon-btn" id="btn-ai-history" title="历史对话">
                 <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 4.9V8l2.1 1.3" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
-              <button class="icon-btn" id="btn-ai-clear" title="新对话">
+              <button class="icon-btn" id="btn-ai-clear" title="新对话（复制终端会话）">
                 <svg viewBox="0 0 16 16"><path d="M3 3.8h10v6.4H7.2L4.6 12.4V10.2H3V3.8Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/><path d="M8 5.4v2.8M6.6 6.8h2.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+              </button>
+              <button class="icon-btn" id="btn-ai-clear-current" title="清空当前会话" aria-label="清空当前会话" disabled>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.8 4.5h10.4M6 4.5V2.8h4v1.7M4.1 4.5l.6 8.7h6.6l.6-8.7M6.7 7v3.6M9.3 7v3.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
               <button class="icon-btn" id="btn-ai-collapse" title="收起面板">
                 <svg viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -458,13 +484,22 @@
           <button type="button" class="ghost-btn" data-toggle-password="host-passphrase">显示</button>
         </div>
       </div>
+      <label class="checkline">
+        <input type="checkbox" id="host-skip-key-verification">
+        <span>无条件信任服务器（跳过 SSH 主机密钥校验）</span>
+      </label>
       <label class="checkline" id="host-save-line">
         <input type="checkbox" id="host-save" checked>
         <span>保存到主机列表（密码使用 Windows DPAPI 加密存储）</span>
       </label>
-      <p class="form-error hidden" id="host-error"></p>
+      <p class="form-error hidden" id="host-error" role="alert"></p>
+      <div class="host-test-result hidden" id="host-test-result">
+        <p class="field-hint connection-error-detail" id="host-test-status" role="status"></p>
+        <button type="button" class="btn small ghost hidden" id="host-test-copy">复制报错</button>
+      </div>
       <div class="modal-actions">
         <button type="button" class="btn ghost" data-close="host-modal">取消</button>
+        <button type="button" class="btn ghost" id="host-test">测试连接</button>
         <button type="submit" class="btn primary" id="host-connect">连接</button>
       </div>
     </form>
@@ -639,6 +674,11 @@
             <p class="field-hint">添加一个 OpenAI 兼容供应商（Base URL + API Key），点「获取模型」会向上游 <code>/models</code> 拉取并自动加入全部模型，无需逐个勾选；之后按设定的间隔自动刷新同步。</p>
             <button class="btn small primary" id="btn-add-provider">添加供应商</button>
           </div>
+          <div class="field">
+            <label for="set-system-prompt">AI 助手系统提示词</label>
+            <textarea id="set-system-prompt" rows="6" maxlength="16000" placeholder="留空使用内置默认提示词；可自定义助手角色、语言和回复风格。"></textarea>
+            <p class="field-hint">保存后下一次发送消息时生效，重启后保留。主机环境与工具使用规则由程序自动附加，命令确认策略不受影响。</p>
+          </div>
           <div class="models-syncbar">
             <label for="set-sync-hours">自动同步模型</label>
             <select id="set-sync-hours">
@@ -652,14 +692,18 @@
             <button type="button" class="btn small ghost" id="btn-sync-models">立即同步</button>
           </div>
           <div class="model-list" id="provider-list"></div>
-          <p class="field-hint">API Key 使用 Windows DPAPI 加密保存，界面与日志中不会出现明文。</p>
+          <p class="field-hint">API Key 使用 Windows DPAPI 加密保存，编辑时自动回填并默认隐藏，可点击「显示」查看。</p>
+          <div class="modal-actions">
+            <span class="settings-save-hint" id="model-save-hint"></span>
+            <button type="button" class="btn primary" id="btn-save-model-settings">保存设置</button>
+          </div>
         </section>
 
         <section class="settings-pane" data-pane="about">
           <div class="about-card">
-            <img class="about-logo" src="assets/Shell.png" alt="yhShell" draggable="false">
+            <img class="about-logo" src="assets/Shell.png" alt="yhShell-Rust" draggable="false">
             <div>
-              <h4>yhShell <span class="muted" id="about-version">v0.1.0</span></h4>
+              <h4>yhShell-Rust <span class="muted" id="about-version">v0.1.0</span></h4>
               <p>pywebview + xterm.js + paramiko 构建的 SSH 客户端，内置可自定义的 AI Agent。</p>
             </div>
           </div>
@@ -765,7 +809,7 @@
             <button type="button" class="btn small ghost" id="btn-fetch-models">获取模型</button>
           </div>
         </div>
-        <p class="field-hint" id="model-pick-hint">点「获取模型」请求上游 /models；成功后全部模型自动加入，无需逐个勾选。</p>
+        <p class="field-hint" id="model-pick-hint">点「获取模型」加载上游候选列表，勾选需要使用的模型后保存。</p>
         <input id="model-filter" class="model-filter hidden" type="search" placeholder="搜索或输入模型 id…">
         <div class="model-picker" id="model-picker"></div>
         <div class="models-pick-foot hidden" id="model-pick-foot">
@@ -807,6 +851,18 @@
     <div class="modal-actions">
       <button class="btn ghost" id="confirm-cancel">取消</button>
       <button class="btn danger" id="confirm-ok">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="connection-error-modal">
+  <div class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="connection-error-title" aria-describedby="connection-error-text">
+    <h3 id="connection-error-title">连接失败</h3>
+    <p class="connection-error-detail" id="connection-error-text"></p>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="connection-error-copy">复制报错</button>
+      <button class="btn ghost" id="connection-error-cancel" data-close="connection-error-modal">取消</button>
+      <button class="btn primary" id="connection-error-retry">重试</button>
     </div>
   </div>
 </div>

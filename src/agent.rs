@@ -442,7 +442,7 @@ struct Inner {
     store: Arc<Mutex<Store>>,
     sessions: SessionManager,
     events: Arc<Mutex<VecDeque<Value>>>,
-    chats: Mutex<HashMap<String, (String, Arc<Conversation>)>>,
+    chats: Mutex<HashMap<String, Arc<Conversation>>>,
     archive: Option<ConversationArchive>,
 }
 #[derive(Clone)]
@@ -469,14 +469,15 @@ impl AgentService {
             }),
         }
     }
-    fn conv(&self, id: &str) -> (String, Arc<Conversation>) {
-        self.inner
-            .chats
-            .lock()
-            .unwrap()
-            .entry(id.into())
-            .or_insert_with(|| (id.into(), Arc::new(Conversation::new())))
-            .clone()
+    fn conv(&self, id: &str) -> Option<Arc<Conversation>> {
+        let mut chats = self.inner.chats.lock().unwrap();
+        self.inner.sessions.session_profile(id)?;
+        Some(
+            chats
+                .entry(id.into())
+                .or_insert_with(|| Arc::new(Conversation::new()))
+                .clone(),
+        )
     }
     fn emit(&self, id: &str, ssh: &str, mut event: Value) {
         event["session"] = json!(id);
@@ -532,17 +533,12 @@ impl AgentService {
         json!(entries)
     }
     pub fn forget(&self, ssh: &str) {
-        let mut chats = self.inner.chats.lock().unwrap();
-        chats.retain(|id, (sid, c)| {
-            let keep = id != ssh && sid != ssh;
-            if !keep {
-                c.cancel.store(true, Ordering::SeqCst);
-            }
-            keep
-        });
+        if let Some(c) = self.inner.chats.lock().unwrap().remove(ssh) {
+            c.cancel.store(true, Ordering::SeqCst);
+        }
     }
     pub fn detach_record(&self, record: &str) {
-        for (_, c) in self.inner.chats.lock().unwrap().values() {
+        for c in self.inner.chats.lock().unwrap().values() {
             let mut st = c.state.lock().unwrap();
             if st.record == record {
                 st.record.clear();
@@ -552,49 +548,49 @@ impl AgentService {
     }
     pub fn dispatch(&self, method: &str, args: &[Value]) -> Option<Result<Value, String>> {
         let a = |i: usize| args.get(i).map(s).unwrap_or("");
+        if !matches!(
+            method,
+            "agent_create"
+                | "agent_send"
+                | "agent_history"
+                | "agent_cancel"
+                | "agent_clear"
+                | "agent_resolve"
+                | "agent_load"
+        ) {
+            return None;
+        }
         let id = a(0);
+        let Some(c) = self.conv(id) else {
+            return Some(Ok(json!({"ok":false,"error":"会话不存在，请先连接服务器"})));
+        };
         let result = match method {
-            "agent_create" => {
-                if self.inner.sessions.session_profile(id).is_none() {
-                    json!({"ok":false,"error":"请先连接服务器"})
-                } else {
-                    let chat = uid();
-                    self.inner
-                        .chats
-                        .lock()
-                        .unwrap()
-                        .insert(chat.clone(), (id.into(), Arc::new(Conversation::new())));
-                    json!({"ok":true,"chatId":chat})
-                }
-            }
-            "agent_send" => self.send(id, a(1)),
+            "agent_create" => json!({"ok":true,"chatId":id}),
+            "agent_send" => self.send(id, c, a(1)),
             "agent_history" => {
-                let (_, c) = self.conv(id);
                 let messages = Self::history(&c);
                 let busy = c.state.lock().unwrap().busy;
                 json!({"ok":true,"messages":messages,"busy":busy})
             }
             "agent_cancel" => {
-                let (ssh, c) = self.conv(id);
                 c.cancel.store(true, Ordering::SeqCst);
                 let pending = {
                     let mut st = c.state.lock().unwrap();
                     if st.executing {
-                        let _ = self.inner.sessions.interrupt(&ssh);
+                        let _ = self.inner.sessions.interrupt(id);
                     }
                     let mut pending = std::mem::take(&mut st.pending);
                     pending.extend(st.decisions.drain(..).map(|(call, _)| call));
                     pending
                 };
                 for call in pending {
-                    self.skip(id, &ssh, &c, &call);
+                    self.skip(id, id, &c, &call);
                 }
-                self.busy(id, &ssh, &c, false);
-                self.emit(id, &ssh, json!({"type":"cancelled"}));
+                self.busy(id, id, &c, false);
+                self.emit(id, id, json!({"type":"cancelled"}));
                 json!({"ok":true})
             }
             "agent_clear" => {
-                let (ssh, c) = self.conv(id);
                 let mut st = c.state.lock().unwrap();
                 if st.running {
                     json!({"ok":false,"error":"AI 正在回复中，请先取消并等待结束"})
@@ -602,23 +598,22 @@ impl AgentService {
                     c.cancel.store(true, Ordering::SeqCst);
                     *st = State::default();
                     drop(st);
-                    self.emit(id, &ssh, json!({"type":"busy","busy":false}));
+                    self.emit(id, id, json!({"type":"busy","busy":false}));
                     json!({"ok":true})
                 }
             }
-            "agent_resolve" => self.resolve(id, a(1), a(2), a(3)),
-            "agent_load" => self.load(id, a(1)),
+            "agent_resolve" => self.resolve(id, c, a(1), a(2), a(3)),
+            "agent_load" => self.load(id, c, a(1)),
             _ => return None,
         };
         Some(Ok(result))
     }
-    fn send(&self, id: &str, text: &str) -> Value {
+    fn send(&self, id: &str, c: Arc<Conversation>, text: &str) -> Value {
         let text = text.trim();
         if text.is_empty() {
             return json!({"ok":false,"error":"消息为空"});
         }
-        let (ssh, c) = self.conv(id);
-        let Some(profile) = self.inner.sessions.session_profile(&ssh) else {
+        let Some(profile) = self.inner.sessions.session_profile(id) else {
             return json!({"ok":false,"error":"会话不存在，请先连接服务器"});
         };
         {
@@ -646,16 +641,22 @@ impl AgentService {
             st.busy = true;
             c.cancel.store(false, Ordering::SeqCst);
         }
-        self.persist(id, &ssh, &c);
-        self.emit(id, &ssh, json!({"type":"busy","busy":true}));
-        self.spawn(id.into(), ssh, c);
+        self.persist(id, id, &c);
+        self.emit(id, id, json!({"type":"busy","busy":true}));
+        self.spawn(id.into(), c);
         json!({"ok":true})
     }
-    fn resolve(&self, id: &str, call: &str, action: &str, command: &str) -> Value {
+    fn resolve(
+        &self,
+        id: &str,
+        c: Arc<Conversation>,
+        call: &str,
+        action: &str,
+        command: &str,
+    ) -> Value {
         if action != "run" && action != "skip" {
             return json!({"ok":false,"error":"无效操作"});
         }
-        let (ssh, c) = self.conv(id);
         let start;
         {
             let mut st = c.state.lock().unwrap();
@@ -673,16 +674,15 @@ impl AgentService {
             }
         }
         if start {
-            self.spawn(id.into(), ssh, c);
+            self.spawn(id.into(), c);
         }
         json!({"ok":true})
     }
-    fn load(&self, id: &str, record: &str) -> Value {
+    fn load(&self, id: &str, c: Arc<Conversation>, record: &str) -> Value {
         let Some(a) = &self.inner.archive else {
             return json!({"ok":false,"error":"本地对话存储不可用"});
         };
-        let (ssh, c) = self.conv(id);
-        let Some(p) = self.inner.sessions.session_profile(&ssh) else {
+        let Some(p) = self.inner.sessions.session_profile(id) else {
             return json!({"ok":false,"error":"请先连接服务器再继续历史对话"});
         };
         let Some(r) = a.get(record) else {
@@ -711,11 +711,11 @@ impl AgentService {
         }
         json!({"ok":true,"entries":Self::history(&c)})
     }
-    fn spawn(&self, id: String, ssh: String, c: Arc<Conversation>) {
+    fn spawn(&self, id: String, c: Arc<Conversation>) {
         let this = self.clone();
         std::thread::spawn(move || {
             let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.run(&id, &ssh, &c)));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.run(&id, &id, &c)));
             if result.is_err() {
                 if let Ok(mut st) = c.state.lock() {
                     st.running = false;
@@ -723,10 +723,10 @@ impl AgentService {
                 }
                 this.emit(
                     &id,
-                    &ssh,
+                    &id,
                     json!({"type":"error","message":"AI 工作线程异常退出"}),
                 );
-                this.emit(&id, &ssh, json!({"type":"busy","busy":false}));
+                this.emit(&id, &id, json!({"type":"busy","busy":false}));
             }
         });
     }
@@ -809,7 +809,7 @@ impl AgentService {
         self.emit(id,ssh,json!({"type":"tool_update","callId":call,"status":status,"output":output,"exitCode":exit}));
         self.persist(id, ssh, c);
     }
-    fn run(&self, id: &str, ssh: &str, c: &Conversation) {
+    fn run(&self, id: &str, ssh: &str, c: &Arc<Conversation>) {
         self.busy(id, ssh, c, true);
         let outcome = (|| -> Result<(), String> {
             if self.inner.sessions.session_profile(ssh).is_none() {
@@ -862,8 +862,15 @@ impl AgentService {
                     }
                     st.steps += 1;
                     let p = &st.identity;
+                    let custom_prompt = s(&st.settings["systemPrompt"]).trim();
+                    let instructions = if custom_prompt.is_empty() {
+                        "你是 yhShell 桌面 SSH 客户端内置 AI 运维助手。使用简体中文（用户使用其他语言时跟随用户），结论优先、简洁专业。"
+                    } else {
+                        custom_prompt
+                    };
                     let prompt = format!(
-                        "你是 yhShell 桌面 SSH 客户端内置 AI 运维助手。使用简体中文（用户使用其他语言时跟随用户），结论优先、简洁专业。\n当前主机：{}@{}:{}；环境：{}；工作目录：远端 shell 当前目录。\n需要读取或修改远端服务器时必须调用 run_command，不得臆造输出。命令直接输入用户可见终端，禁止全屏交互程序或需要密码输入的命令。执行结果后继续推理直到给出结论。优先只读收集信息；修改操作先说明目的和风险。危险操作（删除关键路径、格式化、写磁盘、修改防火墙/SSH、重启/关机、清空数据）必须用户明确要求并确认风险。输出截断时缩小范围；失败时先分析，不盲目重复。",
+                        "{}\n当前主机：{}@{}:{}；环境：{}；工作目录：远端 shell 当前目录。\n需要读取或修改远端服务器时必须调用 run_command，不得臆造输出。命令直接输入用户可见终端，禁止全屏交互程序或需要密码输入的命令。执行结果后继续推理直到给出结论。优先只读收集信息；修改操作先说明目的和风险。危险操作（删除关键路径、格式化、写磁盘、修改防火墙/SSH、重启/关机、清空数据）必须用户明确要求并确认风险。输出截断时缩小范围；失败时先分析，不盲目重复。",
+                        instructions,
                         s(&p["username"]),
                         s(&p["host"]),
                         p["port"],
@@ -986,8 +993,7 @@ impl AgentService {
             restart
         };
         if restart {
-            let (_, live) = self.conv(id);
-            self.spawn(id.into(), ssh.into(), live);
+            self.spawn(id.into(), c.clone());
         }
     }
 }

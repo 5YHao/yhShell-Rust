@@ -1,10 +1,11 @@
-//! One owning SSH thread per terminal. No blocking network call holds a UI lock.
+//! One owning SSH thread per connection, with independent channels for each terminal.
 use crate::{
     transfer::{ZmodemTransfer, now},
     zmodem::{self, Link},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use serde_json::{Value, json};
-use ssh2::{CheckResult, KeyboardInteractivePrompt, KnownHostFileKind, Prompt, Session};
+use ssh2::{BlockDirections, Channel, CheckResult, KeyboardInteractivePrompt, KnownHostFileKind, Prompt, Session};
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
@@ -42,9 +43,18 @@ struct State {
     noise: Vec<String>,
     pending: String,
 }
+struct OpenTerminal {
+    terminal: Arc<Terminal>,
+    rx: Receiver<Command>,
+    cols: u32,
+    rows: u32,
+}
+type OpenQueue = Arc<Mutex<Option<VecDeque<OpenTerminal>>>>;
+
 struct Terminal {
     id: String,
     profile: Value,
+    opens: OpenQueue,
     state: Mutex<State>,
     wake: Condvar,
     tx: SyncSender<Command>,
@@ -139,6 +149,19 @@ impl SessionManager {
     pub fn update_settings(&self, settings: Value) {
         *self.inner.settings.lock().unwrap() = settings;
     }
+    pub fn test_connection(&self, profile: &Value) -> Result<bool> {
+        let settings = self.inner.settings.lock().unwrap().clone();
+        let ssh = connect_ssh(profile, &settings)?;
+        Ok(authenticate(&ssh, profile, None)? == AuthOutcome::Authenticated)
+    }
+    pub fn reconnect(&self, id: &str, cols: u32, rows: u32, profile: Value) -> Result<Value> {
+        let t = self.get(id)?;
+        if t.state.lock().unwrap().status == "connecting" {
+            return Err("正在连接，请稍候".into());
+        }
+        t.close();
+        self.start(profile, Some(id.to_owned()), cols, rows)
+    }
     pub fn session_profile(&self, id: &str) -> Option<Value> {
         self.inner
             .sessions
@@ -156,19 +179,22 @@ impl SessionManager {
             .cloned()
             .ok_or_else(|| "会话不存在".into())
     }
-    fn start(&self, profile: Value, id: Option<String>, cols: u32, rows: u32) -> Result<Value> {
-        if text(&profile, "host").trim().is_empty() || text(&profile, "username").trim().is_empty()
-        {
-            return Err("请填写主机地址与用户名".into());
-        }
+    fn terminal(
+        &self,
+        profile: Value,
+        id: Option<String>,
+        opens: OpenQueue,
+        fingerprint: String,
+    ) -> (Arc<Terminal>, Receiver<Command>) {
         let (tx, rx) = mpsc::sync_channel(128);
         let t = Arc::new(Terminal {
             id: id.unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..12].to_owned()),
             profile,
+            opens,
             state: Mutex::new(State {
                 status: "connecting".into(),
                 error: String::new(),
-                fingerprint: String::new(),
+                fingerprint,
                 output: String::new(),
                 agent: String::new(),
                 last: Instant::now(),
@@ -190,24 +216,37 @@ impl SessionManager {
             .lock()
             .unwrap()
             .insert(t.id.clone(), t.clone());
+        (t, rx)
+    }
+    fn start(&self, profile: Value, id: Option<String>, cols: u32, rows: u32) -> Result<Value> {
+        if text(&profile, "host").trim().is_empty() || text(&profile, "username").trim().is_empty()
+        {
+            return Err("请填写主机地址与用户名".into());
+        }
+        let opens = Arc::new(Mutex::new(Some(VecDeque::new())));
+        let (t, rx) = self.terminal(profile, id, opens, String::new());
         let result = json!({"ok":true,"session":t.info()});
         let manager = self.clone();
         thread::spawn(move || {
             if let Err(e) = run(&t, rx, &manager, cols, rows) {
                 t.error(e);
-            } else {
-                let mut s = t.state.lock().unwrap();
-                if s.status != "error" {
-                    s.status = "closed".into();
-                }
             }
-            let s = t.state.lock().unwrap();
-            if let Some(tr) = &s.transfer {
-                tr.link.eof();
-            }
-            drop(s);
-            t.wake.notify_all();
         });
+        Ok(result)
+    }
+    fn duplicate(&self, source: &Terminal, cols: u32, rows: u32) -> Result<Value> {
+        let fingerprint = {
+            let s = source.state.lock().unwrap();
+            if s.status != "connected" {
+                return Err("原会话未连接，请连接后再复制".into());
+            }
+            s.fingerprint.clone()
+        };
+        let mut opens = source.opens.lock().unwrap();
+        let queue = opens.as_mut().ok_or("原 SSH 连接已断开，请重新连接后再复制")?;
+        let (terminal, rx) = self.terminal(source.profile.clone(), None, source.opens.clone(), fingerprint);
+        let result = json!({"ok":true,"session":terminal.info()});
+        queue.push_back(OpenTerminal { terminal, rx, cols, rows });
         Ok(result)
     }
     pub fn poll(&self) -> Value {
@@ -237,7 +276,6 @@ impl SessionManager {
     pub fn dispatch(&self, method: &str, args: &[Value]) -> Option<Result<Value>> {
         let known = [
             "connect",
-            "reconnect_session",
             "duplicate_session",
             "disconnect",
             "close_session",
@@ -268,24 +306,13 @@ impl SessionManager {
                         p["rows"].as_u64().unwrap_or(32).clamp(1, 4096) as u32,
                     )
                 }
-                "reconnect_session" | "duplicate_session" => {
+                "duplicate_session" => {
                     let t = self.get(&id)?;
-                    if method == "reconnect_session" {
-                        if t.state.lock().unwrap().status == "connecting" {
-                            return Err("正在连接，请稍候".into());
-                        }
-                        t.close();
+                    if matches!(text(&t.profile, "auth"), "password_mfa" | "key_mfa") {
+                        self.duplicate(&t, cols, rows)
+                    } else {
+                        self.start(t.profile.clone(), None, cols, rows)
                     }
-                    self.start(
-                        t.profile.clone(),
-                        if method == "reconnect_session" {
-                            Some(id)
-                        } else {
-                            None
-                        },
-                        cols,
-                        rows,
-                    )
                 }
                 "shutdown_sessions" => {
                     let sessions = std::mem::take(&mut *self.inner.sessions.lock().unwrap());
@@ -587,12 +614,40 @@ pub fn validate_command(s: &str) -> Result<()> {
     }
     Ok(())
 }
-struct Auth {
-    terminal: Arc<Terminal>,
+fn is_password_prompt(text: &str) -> bool {
+    let text = text.to_lowercase();
+    ["password", "密码", "口令"]
+        .iter()
+        .any(|v| text.contains(v))
+        && ![
+            "otp",
+            "token",
+            "verification",
+            "one-time",
+            "one time",
+            "passcode",
+            "验证码",
+            "动态",
+            "一次性",
+            "令牌",
+        ]
+        .iter()
+        .any(|v| text.contains(v))
+}
+
+#[derive(PartialEq, Eq)]
+enum AuthOutcome {
+    Authenticated,
+    InteractionRequired,
+}
+
+struct Auth<'t> {
+    terminal: Option<&'t Terminal>,
     password: Option<String>,
     failure: Option<String>,
+    interaction_required: bool,
 }
-impl KeyboardInteractivePrompt for Auth {
+impl KeyboardInteractivePrompt for Auth<'_> {
     fn prompt<'a>(
         &mut self,
         user: &str,
@@ -600,17 +655,17 @@ impl KeyboardInteractivePrompt for Auth {
         prompts: &[Prompt<'a>],
     ) -> Vec<String> {
         let mut answers = vec![String::new(); prompts.len()];
+        if self.interaction_required {
+            return answers;
+        }
+        if self.failure.is_some() || self.terminal.is_some_and(|t| t.state.lock().unwrap().closed) {
+            self.failure.get_or_insert_with(|| "二次验证已取消".into());
+            return answers;
+        }
         let mut indexes = Vec::new();
         let mut pending = Vec::new();
         for (i, p) in prompts.iter().enumerate() {
-            let lower = p.text.to_lowercase();
-            if !p.echo
-                && self.password.is_some()
-                && (lower.contains("password") || lower.contains("密码") || lower.contains("口令"))
-                && !lower.contains("otp")
-                && !lower.contains("token")
-                && !lower.contains("verification")
-            {
+            if !p.echo && self.password.is_some() && is_password_prompt(&p.text) {
                 answers[i] = self.password.take().unwrap();
             } else {
                 indexes.push(i);
@@ -620,14 +675,17 @@ impl KeyboardInteractivePrompt for Auth {
         if indexes.is_empty() {
             return answers;
         }
+        let Some(terminal) = self.terminal else {
+            self.interaction_required = true;
+            return vec![String::new(); prompts.len()];
+        };
         let id = Uuid::new_v4().simple().to_string();
-        let mut s = self.terminal.state.lock().unwrap();
+        let mut s = terminal.state.lock().unwrap();
         s.challenge = json!({"id":id,"title":if user.is_empty(){"二次验证"}else{user},"instructions":instructions,"prompts":pending});
         s.answers = None;
         let deadline = Instant::now() + Duration::from_secs(180);
         while s.answers.is_none() && !s.closed && Instant::now() < deadline {
-            s = self
-                .terminal
+            s = terminal
                 .wake
                 .wait_timeout(s, Duration::from_millis(250))
                 .unwrap()
@@ -647,14 +705,7 @@ impl KeyboardInteractivePrompt for Auth {
         answers
     }
 }
-fn run(
-    t: &Arc<Terminal>,
-    rx: Receiver<Command>,
-    manager: &SessionManager,
-    cols: u32,
-    rows: u32,
-) -> Result<()> {
-    let p = &t.profile;
+fn connect_ssh(p: &Value, settings: &Value) -> Result<Session> {
     let host = text(p, "host");
     let port = p["port"].as_u64().unwrap_or(22);
     if port == 0 || port > 65535 {
@@ -682,21 +733,35 @@ fn run(
     let mut ssh = Session::new().map_err(|e| e.to_string())?;
     ssh.set_tcp_stream(tcp);
     ssh.set_timeout(30_000);
-    ssh.handshake().map_err(|e| format!("SSH 握手失败：{e}"))?;
-    let settings = manager.inner.settings.lock().unwrap().clone();
-    verify_host(&ssh, host, port as u16, &settings)?;
-    t.state.lock().unwrap().fingerprint = ssh
-        .host_key_hash(ssh2::HashType::Sha256)
-        .map(|b| {
-            b.iter()
-                .map(|v| format!("{v:02x}"))
-                .collect::<Vec<_>>()
-                .join(":")
-        })
-        .unwrap_or_default();
+    ssh.handshake().map_err(|e| {
+        let kex = ssh.supported_algs(ssh2::MethodType::Kex).unwrap_or_default().join(", ");
+        let hostkeys = ssh.supported_algs(ssh2::MethodType::HostKey).unwrap_or_default().join(", ");
+        format!("SSH 握手失败（尚未进入密码/MFA 认证）：{e}；客户端密钥交换：{kex}；主机密钥：{hostkeys}")
+    })?;
+    if p["skipHostKeyVerification"].as_bool() != Some(true) {
+        verify_host(&ssh, host, port as u16, settings)?;
+    }
+    Ok(ssh)
+}
+
+fn auth_methods(ssh: &Session, user: &str) -> Result<String> {
+    let methods = ssh.auth_methods(user);
+    if ssh.authenticated() {
+        return Ok(String::new());
+    }
+    methods.map(str::to_owned).map_err(|e| format!("无法获取服务器支持的 SSH 认证方式：{e}"))
+}
+
+fn supports_auth(methods: &str, method: &str) -> bool {
+    methods.split(',').any(|item| item == method)
+}
+
+fn authenticate(ssh: &Session, p: &Value, terminal: Option<&Terminal>) -> Result<AuthOutcome> {
     let user = text(p, "username");
     let auth = text(p, "auth");
+    let password = text(p, "password");
     let mut last_auth = String::new();
+    let mut advertised = None;
     match auth {
         "none" => {
             let _ = ssh.auth_methods(user);
@@ -726,59 +791,221 @@ fn run(
             }
         }
         _ => {
-            if let Err(e) = ssh.userauth_password(user, text(p, "password")) {
-                last_auth = e.to_string();
+            let methods = auth_methods(ssh, user)?;
+            if ssh.authenticated() {
+                return Ok(AuthOutcome::Authenticated);
+            }
+            if supports_auth(&methods, "password") && !password.is_empty() {
+                if let Err(e) = ssh.userauth_password(user, password) {
+                    last_auth = format!("密码认证：{e}");
+                }
+            } else {
+                if supports_auth(&methods, "password") {
+                    last_auth = "请填写登录密码".into();
+                }
+                advertised = Some(methods);
             }
         }
     }
     if !ssh.authenticated() && auth != "none" {
-        let methods = ssh.auth_methods(user).unwrap_or("").to_owned();
-        if methods.contains("keyboard-interactive") {
-            ssh.set_timeout(200_000);
-            let mut handler = Auth {
-                terminal: t.clone(),
-                password: if matches!(auth, "key" | "key_mfa" | "agent") {
-                    None
-                } else {
-                    Some(text(p, "password").to_owned())
-                },
-                failure: None,
-            };
-            if let Err(e) = ssh.userauth_keyboard_interactive(user, &mut handler) {
-                last_auth = e.to_string();
+        let methods = match advertised {
+            Some(methods) => methods,
+            None => auth_methods(ssh, user).map_err(|e| {
+                if last_auth.is_empty() { e } else { format!("{e}；{last_auth}") }
+            })?,
+        };
+        if supports_auth(&methods, "keyboard-interactive") {
+            if terminal.is_some() {
+                ssh.set_timeout(200_000);
             }
+            let mut handler = Auth {
+                terminal,
+                password: (!matches!(auth, "key" | "key_mfa" | "agent") && !password.is_empty())
+                    .then(|| password.to_owned()),
+                failure: None,
+                interaction_required: false,
+            };
+            let result = ssh.userauth_keyboard_interactive(user, &mut handler);
             if let Some(e) = handler.failure {
                 return Err(e);
             }
+            if handler.interaction_required && !ssh.authenticated() {
+                return Ok(AuthOutcome::InteractionRequired);
+            }
+            if let Err(e) = result {
+                if !last_auth.is_empty() {
+                    last_auth.push_str("；");
+                }
+                last_auth.push_str(&format!("交互式认证：{e}"));
+            }
+        } else if last_auth.is_empty() {
+            last_auth = format!("当前认证方式不可用；服务器提供：{methods}");
         }
     }
     if !ssh.authenticated() {
-        return Err(format!("SSH 认证未完成（不一定是密码错误）：{last_auth}"));
+        if last_auth.is_empty() {
+            last_auth = "服务器未接受当前认证方式".into();
+        }
+        return Err(format!("SSH 认证未完成：{last_auth}"));
     }
+    Ok(AuthOutcome::Authenticated)
+}
+
+fn run(
+    t: &Arc<Terminal>,
+    rx: Receiver<Command>,
+    manager: &SessionManager,
+    cols: u32,
+    rows: u32,
+) -> Result<()> {
+    let settings = manager.inner.settings.lock().unwrap().clone();
+    let ssh = connect_ssh(&t.profile, &settings)?;
+    t.state.lock().unwrap().fingerprint = ssh
+        .host_key_hash(ssh2::HashType::Sha256)
+        .map(|b| {
+            b.iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .unwrap_or_default();
+    authenticate(&ssh, &t.profile, Some(t.as_ref()))?;
     ssh.set_timeout(30_000);
+    let first = open_shell(&ssh, OpenTerminal { terminal: t.clone(), rx, cols, rows })?;
+    ssh.set_timeout(5_000);
+    ssh.set_keepalive(true, 30);
+    ssh.set_blocking(false);
+    let mut channels: Vec<_> = first.into_iter().collect();
+    let mut closing: Vec<Channel> = Vec::new();
+    loop {
+        closing.retain_mut(|channel| {
+            retry_outbound(&ssh, || channel.close(), would_block)
+                .is_err_and(|e| would_block(&e))
+        });
+        let next = {
+            let mut opens = t.opens.lock().unwrap();
+            let next = opens.as_mut().and_then(VecDeque::pop_front);
+            if channels.is_empty() && next.is_none() {
+                *opens = None;
+                return Ok(());
+            }
+            next
+        };
+
+        if let Some(request) = next {
+            ssh.set_blocking(true);
+            let terminal = request.terminal.clone();
+            let opened = open_shell(&ssh, request);
+            ssh.set_blocking(false);
+            match opened {
+                Ok(Some(channel)) => channels.push(channel),
+                Ok(None) => {}
+                Err(e) => terminal.error(format!("无法在原 SSH 连接上打开新终端：{e}")),
+            }
+        }
+        let mut busy = false;
+        let mut index = 0;
+        while index < channels.len() {
+            match channels[index].step(&ssh, manager) {
+                Ok(Some(progress)) => {
+                    busy |= progress;
+                    index += 1;
+                }
+                result => {
+                    let io = channels.swap_remove(index);
+                    io.finish(result.err());
+                    closing.push(io.channel);
+                }
+            }
+        }
+        let _ = ssh.keepalive_send();
+        if !busy {
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+}
+
+fn would_block(error: &ssh2::Error) -> bool {
+    error.code() == ssh2::ErrorCode::Session(-37)
+}
+
+fn retry_outbound<T, E>(
+    ssh: &Session,
+    mut operation: impl FnMut() -> std::result::Result<T, E>,
+    blocked: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    let result = operation();
+    // A partial packet must be finished by the same operation before switching channels.
+    if result.as_ref().is_err_and(blocked)
+        && matches!(ssh.block_directions(), BlockDirections::Outbound | BlockDirections::Both)
+    {
+        ssh.set_blocking(true);
+        let result = operation();
+        ssh.set_blocking(false);
+        return result;
+    }
+    result
+}
+
+fn open_shell(ssh: &Session, request: OpenTerminal) -> Result<Option<TerminalIo>> {
+    let OpenTerminal { terminal, rx, cols, rows } = request;
+    if terminal.state.lock().unwrap().closed {
+        return Ok(None);
+    }
     let mut channel = ssh.channel_session().map_err(|e| e.to_string())?;
     channel
         .request_pty("xterm-256color", None, Some((cols, rows, 0, 0)))
         .map_err(|e| e.to_string())?;
     channel.shell().map_err(|e| e.to_string())?;
-    ssh.set_keepalive(true, 30);
-    ssh.set_blocking(false);
     {
-        let mut s = t.state.lock().unwrap();
-        if s.closed {
-            return Ok(());
+        let mut s = terminal.state.lock().unwrap();
+        if !s.closed {
+            s.status = "connected".into();
         }
-        s.status = "connected".into();
     }
-    t.wake.notify_all();
-    let mut pending = VecDeque::<Vec<u8>>::new();
-    let mut write_offset = 0;
-    let mut detection = Vec::new();
-    let mut utf8 = Vec::new();
-    let mut active: Option<ZmodemTransfer> = None;
-    let mut buf = [0; 32768];
-    let mut eof = false;
-    loop {
+    terminal.wake.notify_all();
+    Ok(Some(TerminalIo {
+        terminal, rx, channel,
+        pending: VecDeque::new(),
+        write_offset: 0,
+        detection: Vec::new(),
+        utf8: Vec::new(),
+        active: None,
+    }))
+}
+
+struct TerminalIo {
+    terminal: Arc<Terminal>,
+    rx: Receiver<Command>,
+    channel: Channel,
+    pending: VecDeque<Vec<u8>>,
+    write_offset: usize,
+    detection: Vec<u8>,
+    utf8: Vec<u8>,
+    active: Option<ZmodemTransfer>,
+}
+impl TerminalIo {
+    fn finish(&self, error: Option<String>) {
+        let mut state = self.terminal.state.lock().unwrap();
+        if !state.closed {
+            if let Some(error) = error {
+                state.status = "error".into();
+                state.error = error;
+            } else {
+                state.status = "closed".into();
+            }
+        }
+        if let Some(tr) = &state.transfer {
+            tr.link.eof();
+        }
+        drop(state);
+        self.terminal.wake.notify_all();
+    }
+
+    fn step(&mut self, ssh: &Session, manager: &SessionManager) -> Result<Option<bool>> {
+        let Self { terminal: t, rx, channel, pending, write_offset, detection, utf8, active } = self;
+        let mut buf = [0; 32768];
+        let mut eof = false;
         while pending.len() < 32 {
             let Ok(cmd) = rx.try_recv() else {
                 break;
@@ -786,30 +1013,26 @@ fn run(
             match cmd {
                 Command::Write(b) => pending.push_back(b),
                 Command::Resize(c, r) => {
-                    let _ = channel.request_pty_size(c, r, None, None);
+                    let _ = retry_outbound(ssh, || channel.request_pty_size(c, r, None, None), would_block);
                 }
-                Command::Close => {
-                    if let Some(tr) = &active {
-                        tr.link.eof();
-                    }
-                    let _ = channel.close();
-                    return Ok(());
-                }
+                Command::Close => return Ok(None),
             }
         }
         if t.state.lock().unwrap().closed {
-            return Ok(());
+            return Ok(None);
         }
         let mut busy = false;
         if let Some(front) = pending.front() {
-            match channel.write(&front[write_offset..]) {
+            match retry_outbound(ssh, || channel.write(&front[*write_offset..]), |e| {
+                e.kind() == std::io::ErrorKind::WouldBlock
+            }) {
                 Ok(0) => {}
                 Ok(n) => {
-                    write_offset += n;
+                    *write_offset += n;
                     busy = true;
-                    if write_offset == front.len() {
+                    if *write_offset == front.len() {
                         pending.pop_front();
-                        write_offset = 0;
+                        *write_offset = 0;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -820,7 +1043,7 @@ fn run(
             let tr = active.take().unwrap();
             let left = tr.link.leftover();
             if !left.is_empty() {
-                emit_utf8(t, &mut utf8, &left);
+                emit_utf8(t, utf8, &left);
             }
             t.append(
                 format!(
@@ -833,7 +1056,9 @@ fn run(
                 .as_bytes(),
             );
         }
-        match channel.read(&mut buf) {
+        match retry_outbound(ssh, || channel.read(&mut buf), |e| {
+            e.kind() == std::io::ErrorKind::WouldBlock
+        }) {
             Ok(0) => {
                 if channel.eof() {
                     eof = true;
@@ -841,12 +1066,12 @@ fn run(
             }
             Ok(n) => {
                 busy = true;
-                if let Some(tr) = &active {
+                if let Some(tr) = active.as_ref() {
                     tr.link.feed(&buf[..n]);
                 } else {
                     detection.extend_from_slice(&buf[..n]);
-                    if let Some(i) = zmodem::detect(&detection) {
-                        emit_utf8(t, &mut utf8, &detection[..i]);
+                    if let Some(i) = zmodem::detect(detection) {
+                        emit_utf8(t, utf8, &detection[..i]);
                         let tx = t.tx.clone();
                         let weak = Arc::downgrade(t);
                         let link = Link::new(move |bytes| {
@@ -876,11 +1101,11 @@ fn run(
                         let config = config.get("transfer").cloned().unwrap_or(config);
                         let tr = ZmodemTransfer::start(link, config);
                         t.state.lock().unwrap().transfer = Some(tr.clone());
-                        active = Some(tr);
+                        *active = Some(tr);
                     } else {
-                        let keep = partial_handshake(&detection);
+                        let keep = partial_handshake(detection);
                         let n = detection.len() - keep;
-                        emit_utf8(t, &mut utf8, &detection[..n]);
+                        emit_utf8(t, utf8, &detection[..n]);
                         detection.drain(..n);
                     }
                 }
@@ -889,21 +1114,15 @@ fn run(
             Err(e) => return Err(format!("SSH 读取失败：{e}")),
         }
         if eof {
-            if let Some(tr) = &active {
-                tr.link.eof();
-            }
             if !detection.is_empty() {
-                emit_utf8(t, &mut utf8, &detection);
+                emit_utf8(t, utf8, detection);
             }
             if !utf8.is_empty() {
-                t.append(&utf8);
+                t.append(utf8);
             }
-            return Ok(());
+            return Ok(None);
         }
-        let _ = ssh.keepalive_send();
-        if !busy {
-            thread::sleep(Duration::from_millis(8));
-        }
+        Ok(Some(busy))
     }
 }
 fn emit_utf8(t: &Terminal, pending: &mut Vec<u8>, bytes: &[u8]) {
@@ -972,21 +1191,25 @@ fn verify_host(ssh: &Session, host: &str, port: u16, settings: &Value) -> Result
             .map_err(|e| format!("无法读取 known_hosts：{e}"))?;
     }
     let (key, kind) = ssh.host_key().ok_or("服务器没有提供主机密钥")?;
-    match known.check_port(host, port, key) {
+    let name = if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    match check_host_record(&known, &name, port, key) {
         CheckResult::Match => Ok(()),
-        CheckResult::Mismatch => Err(
-            "主机密钥校验失败：服务器密钥已变更，已拒绝连接；请独立核实后更新 known_hosts".into(),
-        ),
+        CheckResult::Mismatch => {
+            let fingerprint = ssh.host_key_hash(ssh2::HashType::Sha256)
+                .map(|hash| format!("SHA256:{}", STANDARD_NO_PAD.encode(hash)))
+                .unwrap_or_else(|| "不可用".into());
+            let algorithm = ssh.methods(ssh2::MethodType::HostKey).unwrap_or("未知");
+            Err(format!("主机密钥校验失败：收到的密钥与已保存记录不一致，已拒绝连接。\n主机记录：{name}\nknown_hosts：{}\n服务器密钥算法：{algorithm}\n服务器指纹：{fingerprint}\n请通过独立可信渠道核实指纹后再更新记录。", path.display()))
+        }
         CheckResult::Failure => Err("主机密钥校验失败".into()),
         CheckResult::NotFound => {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let name = if port == 22 {
-                host.to_owned()
-            } else {
-                format!("[{host}]:{port}")
-            };
             known
                 .add(&name, key, "yhShell first-use trust", kind.into())
                 .map_err(|e| e.to_string())?;
@@ -997,9 +1220,52 @@ fn verify_host(ssh: &Session, host: &str, port: u16, settings: &Value) -> Result
         }
     }
 }
+fn check_host_record(known: &ssh2::KnownHosts, name: &str, port: u16, key: &[u8]) -> CheckResult {
+    if port == 22 {
+        known.check_port(name, port, key)
+    } else {
+        // check_port also searches the bare host, which belongs to port 22.
+        known.check(name, key)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_hosts_records_isolate_custom_ports() {
+        let ssh = Session::new().unwrap();
+        let mut known = ssh.known_hosts().unwrap();
+        let default_key = b"default host key";
+        let custom_key = b"custom port host key";
+        let kind = ssh2::KnownHostKeyFormat::Ed25519;
+        known.add("example.test", default_key, "", kind).unwrap();
+        assert!(matches!(check_host_record(&known, "[example.test]:2222", 2222, custom_key), CheckResult::NotFound));
+        known.add("[example.test]:2222", custom_key, "", kind).unwrap();
+        assert!(matches!(check_host_record(&known, "example.test", 22, default_key), CheckResult::Match));
+        assert!(matches!(check_host_record(&known, "[example.test]:2222", 2222, custom_key), CheckResult::Match));
+        assert!(matches!(check_host_record(&known, "[example.test]:2222", 2222, default_key), CheckResult::Mismatch));
+        assert!(matches!(check_host_record(&known, "example.test", 22, custom_key), CheckResult::Mismatch));
+    }
+    #[test]
+    fn password_prompt_does_not_consume_otp() {
+        for prompt in ["Password:", "登录密码：", "口令："] {
+            assert!(is_password_prompt(prompt), "{prompt}");
+        }
+        for prompt in [
+            "One-time password:",
+            "One time password:",
+            "动态密码：",
+            "一次性口令：",
+            "验证码：",
+            "Password token:",
+            "Verification password:",
+            "Passcode:",
+        ] {
+            assert!(!is_password_prompt(prompt), "{prompt}");
+        }
+    }
     #[test]
     fn command_safety() {
         for c in ["echo '", "echo x |", "echo \\", "echo \x03"] {

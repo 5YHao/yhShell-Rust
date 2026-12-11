@@ -216,7 +216,7 @@ impl ConversationArchive {
     pub fn to_markdown(&self, r: &Value) -> String {
         let mut s = format!(
             "# {}\n\n- 主机：{} ({}@{}:{})\n- 模型：{}\n",
-            r["title"].as_str().unwrap_or("yhShell 对话"),
+            r["title"].as_str().unwrap_or("yhShell-Rust 对话"),
             r["hostName"].as_str().or(r["host"].as_str()).unwrap_or(""),
             text(&r["username"]),
             text(&r["host"]),

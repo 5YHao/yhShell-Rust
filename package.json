@@ -1,0 +1,16 @@
+{
+  "name": "yhshell-rust",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 -Dev",
+    "dev:web": "vite --config vite.config.js",
+    "build": "powershell -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 -Release",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.9.6",
+    "vite": "6.4.1"
+  }
+}

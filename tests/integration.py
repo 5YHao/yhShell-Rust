@@ -45,7 +45,9 @@ def load_fixture(name):
 
 
 class Backend:
-    def __init__(self, binary, home):
+    TEST_PASSWORD = "yhShell-local-test-密码"
+
+    def __init__(self, binary, home, *, authenticate=True):
         self.home = Path(home)
         self.env = os.environ.copy()
         for key in ("YHSHELL_HOME", "YHSELL_HOME", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
@@ -61,6 +63,21 @@ class Backend:
                 self.lines.put(line)
             self.lines.put(None)
         threading.Thread(target=consume, daemon=True).start()
+        if authenticate:
+            try:
+                self.authenticate()
+            except Exception:
+                self.close()
+                raise
+
+    def authenticate(self):
+        status = self.call("auth_status")["status"]
+        if status == "setup":
+            self.call("auth_setup", self.TEST_PASSWORD, self.TEST_PASSWORD)
+        elif status == "locked":
+            self.call("auth_unlock", self.TEST_PASSWORD)
+        else:
+            check(status == "unlocked", f"unexpected authentication status: {status}")
 
     def call(self, method, *args, ok=True, timeout=45):
         self.process.stdin.write(json.dumps({"method": method, "args": args}, ensure_ascii=False) + "\n")
@@ -305,9 +322,13 @@ def ssh_ai_tests(b, services):
         output.append(p.get("output", {}).get(sid, ""))
         return "INTEGRATION_TERMINAL_OK" in "".join(output)
     wait_for(b, terminal, "real terminal execution")
-    # Independent chats must not share messages.
+    # Each terminal has exactly one chat; duplicating it creates an independent pair.
     chat = b.call("agent_create", sid)["chatId"]
-    other = b.call("agent_create", sid)["chatId"]
+    check(chat == sid == b.call("agent_create", sid)["chatId"], "duplicate agent binding for one terminal")
+    other_sid = b.call("duplicate_session", sid)["session"]["id"]
+    other = b.call("agent_create", other_sid)["chatId"]
+    check(other == other_sid and other != chat, "duplicated terminal did not get an independent chat")
+    wait_for(b, lambda p: any(x["id"] == other_sid and x["status"] == "connected" for x in p["sessions"]), "duplicated SSH session")
     b.call("agent_send", chat, "请检查磁盘与内存")
     events = []
     def pending(p):
@@ -321,6 +342,7 @@ def ssh_ai_tests(b, services):
     call = wait_for(b, pending, "streamed tool approval", timeout=45)
     check(call["command"] == "df -h && free -m", "streamed tool arguments wrong")
     check(b.call("agent_history", other)["messages"] == [], "chat isolation failed")
+    b.call("agent_resolve", other, call["callId"], "run", "", ok=False)
     b.call("agent_resolve", chat, call["callId"], "run", "")
     def finished(p):
         events.extend(p["events"])
@@ -348,6 +370,11 @@ def ssh_ai_tests(b, services):
     b.call("conversation_delete", record["id"])
     b.call("close_session", sid)
     check(not any(s["id"] == sid for s in b.call("poll")["sessions"]), "closed session retained")
+    b.call("agent_create", sid, ok=False)
+    b.call("agent_send", chat, "旧会话", ok=False)
+    b.call("agent_resolve", chat, call["callId"], "run", "", ok=False)
+    b.call("agent_history", other)
+    b.call("close_session", other_sid)
     assert_public(b.call("bootstrap"), "local-only-secret")
     print("PASS localhost SSH terminal, HTTP models/ping, SSE approval/tool roundtrip, isolated chats, archive/resume")
 
@@ -369,16 +396,41 @@ def main():
     home = Path(tempfile.mkdtemp(prefix="yhshell-rust-integration-"))
     backend = None
     try:
-        backend = Backend(options.binary.resolve(), home)
+        backend = Backend(options.binary.resolve(), home, authenticate=False)
+        check(backend.call("auth_status")["status"] == "setup", "fresh home did not require setup")
+        backend.call("bootstrap", ok=False)
+        backend.call("auth_setup", "short", "short", ok=False)
+        backend.call("auth_setup", Backend.TEST_PASSWORD, "different", ok=False)
+        backend.authenticate()
+        record = home / "app-password.phc"
+        stored = record.read_text(encoding="utf-8")
+        check(stored.startswith("$argon2id$") and Backend.TEST_PASSWORD not in stored, "password not securely stored")
         configuration_tests(backend)
         # Restart is a real new process; assert persisted settings and fresh user state.
         backend.close()
-        backend = Backend(options.binary.resolve(), home)
+        backend = Backend(options.binary.resolve(), home, authenticate=False)
+        check(backend.call("auth_status")["status"] == "locked", "restart did not lock the app")
+        backend.call("bootstrap", ok=False)
+        backend.call("poll", ok=False)
+        backend.call("auth_setup", "another-password", "another-password", ok=False)
+        backend.call("auth_unlock", "incorrect-password", ok=False)
+        backend.call("bootstrap", ok=False)
+        time.sleep(1.05)
+        backend.authenticate()
         boot = backend.call("bootstrap")
         check(boot["settings"]["fontSize"] == 28 and not boot["hosts"], "restart persistence failed")
         if not options.config_only:
             with LocalServices(home, options.busybox.resolve()) as services:
                 ssh_ai_tests(backend, services)
+        backend.close()
+        record.write_text("invalid password record", encoding="utf-8")
+        backend = Backend(options.binary.resolve(), home, authenticate=False)
+        backend.call("auth_status", ok=False)
+        backend.call("auth_setup", Backend.TEST_PASSWORD, Backend.TEST_PASSWORD, ok=False)
+        backend.call("auth_unlock", Backend.TEST_PASSWORD, ok=False)
+        backend.call("bootstrap", ok=False)
+        check(record.read_text(encoding="utf-8") == "invalid password record", "corrupt record was replaced")
+        print("PASS application password setup, restart, unlock and corrupt-record protection")
         print("ALL INTEGRATION ASSERTIONS PASSED")
         return 0
     except Exception:

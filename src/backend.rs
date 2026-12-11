@@ -1,5 +1,6 @@
 use crate::{
     agent::{self, AgentService},
+    app_password::AppPassword,
     history::{self, ConversationArchive},
     ssh::SessionManager,
     store::Store,
@@ -9,7 +10,10 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 pub struct Backend {
     pub store: Arc<Mutex<Store>>,
@@ -17,6 +21,8 @@ pub struct Backend {
     pub agent: AgentService,
     pub events: Arc<Mutex<VecDeque<Value>>>,
     pub updater: Mutex<Updater>,
+    app_password: Mutex<AppPassword>,
+    background_started: AtomicBool,
     archive: ConversationArchive,
     sync_lock: Mutex<()>,
     sync_attempts: Mutex<std::collections::HashMap<String, f64>>,
@@ -27,6 +33,7 @@ fn s(a: &[Value], i: usize) -> &str {
 impl Backend {
     pub fn new() -> Result<Arc<Self>, String> {
         let store = Store::new()?;
+        let app_password = Mutex::new(AppPassword::new(&store.directory));
         let archive = ConversationArchive::new(&store.directory)?;
         let updater = Mutex::new(Updater::new(store.directory.clone()));
         let sessions = SessionManager::new(store.settings());
@@ -39,6 +46,8 @@ impl Backend {
             events,
             agent,
             updater,
+            app_password,
+            background_started: AtomicBool::new(false),
             archive,
             sync_lock: Mutex::new(()),
             sync_attempts: Mutex::new(std::collections::HashMap::new()),
@@ -51,6 +60,22 @@ impl Backend {
         }
     }
     fn handle(&self, m: &str, a: &[Value]) -> Result<Value, String> {
+        {
+            let mut auth = self.app_password.lock().unwrap();
+            match m {
+                "auth_status" => return Ok(json!({"ok":true,"status":auth.status()?})),
+                "auth_setup" => {
+                    auth.setup(s(a, 0), s(a, 1))?;
+                    return Ok(json!({"ok":true}));
+                }
+                "auth_unlock" => {
+                    auth.unlock(s(a, 0))?;
+                    return Ok(json!({"ok":true}));
+                }
+                _ if !auth.is_unlocked() => return Err("请先解锁应用".into()),
+                _ => {}
+            }
+        }
         match m {
             "bootstrap" => {
                 let st = self.store.lock().unwrap();
@@ -61,7 +86,7 @@ impl Backend {
                 v["platform"] = json!("Windows");
                 v["appVersion"] = json!(env!("CARGO_PKG_VERSION"));
                 v["pythonVersion"] = json!("Rust native");
-                v["webviewVersion"] = json!("Wry / WebView2");
+                v["webviewVersion"] = json!("Tauri 2 / WebView2");
                 v["defaultDownloadDir"] = json!(default_download_dir());
                 v["updateState"] = self.update_state();
                 Ok(v)
@@ -72,6 +97,17 @@ impl Backend {
                 v["events"] = json!(self.events.lock().unwrap().drain(..).collect::<Vec<_>>());
                 v["time"] = json!(crate::updater::now());
                 Ok(v)
+            }
+            "test_ssh_connection" => {
+                let mut profile = a.first().filter(|p| p.is_object()).cloned().ok_or("连接参数无效")?;
+                if ["host", "username"].iter().any(|&key| profile[key].as_str().unwrap_or("").trim().is_empty()) {
+                    return Err("请填写主机地址和用户名".into());
+                }
+                if let Some(id) = profile["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned) {
+                    self.store.lock().unwrap().fill_host_test_secret(&id, &mut profile)?;
+                }
+                let authenticated = self.sessions.test_connection(&profile)?;
+                Ok(json!({"ok":authenticated,"requiresInteraction":!authenticated}))
             }
             "connect" => {
                 let mut p = a.first().cloned().unwrap_or(json!({}));
@@ -92,9 +128,21 @@ impl Backend {
                 v["hosts"] = self.store.lock().unwrap().public_state()["hosts"].clone();
                 Ok(v)
             }
+            "reconnect_session" => {
+                let id = s(a, 0);
+                let mut profile = self.sessions.session_profile(id).ok_or("会话不存在")?;
+                if let Some(host_id) = profile["id"].as_str().filter(|id| !id.is_empty()) {
+                    profile = self.store.lock().unwrap().host_profile(host_id)?;
+                }
+                let size = |i: usize, default| {
+                    a.get(i).and_then(Value::as_u64).unwrap_or(default).clamp(1, 4096) as u32
+                };
+                self.sessions.reconnect(id, size(1, 120), size(2, 32), profile)
+            }
             "close_session" => {
+                let result = self.sessions.dispatch(m, a).ok_or("会话接口未注册")??;
                 self.agent.forget(s(a, 0));
-                self.sessions.dispatch(m, a).ok_or("会话接口未注册")?
+                Ok(result)
             }
             "save_settings" => {
                 let v = self
@@ -316,6 +364,9 @@ impl Backend {
         v
     }
     pub fn start_background(self: &Arc<Self>) {
+        if self.background_started.swap(true, Ordering::Relaxed) {
+            return;
+        }
         let weak = Arc::downgrade(self);
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(5));

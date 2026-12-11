@@ -1,4 +1,4 @@
-# yhShell Rust
+# yhShell-Rust
 
 参考 yhShell 全功能重构的 Windows 桌面 SSH 客户端。后端使用 Rust；界面保留原项目的 HTML/CSS/JavaScript 和 xterm.js，通过 Wry/WebView2 原生 IPC 连接 Rust，不需要 Python、不启动本地 HTTP 服务。
 

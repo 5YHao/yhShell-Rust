@@ -345,6 +345,7 @@
   let connectCount = 0;
   const tick = (fn, ms) => setTimeout(fn, ms);
   let toolResolved = false;
+  const agentHistory = new Map();
 
   function pushEvent(event) {
     state.events.push(event);
@@ -484,13 +485,14 @@
   }
 
   const api = {
+    auth_status: async () => ({ ok: true, status: 'unlocked' }),
     bootstrap: async () => ({
       ok: true,
       settings,
       ...modelState(),
       hosts,
       snippets: mergedSnippets(),
-      appName: 'yhShell',
+      appName: 'yhShell-Rust',
       defaultDownloadDir: DEFAULT_DOWNLOAD,
       configDir: 'C:\\Users\\you\\AppData\\Roaming\\yhShell',
       platform: 'Windows',
@@ -635,10 +637,12 @@
       return { ok: true, snippets: mergedSnippets() };
     },
     open_folder: async () => ({ ok: true }),
-    agent_create: async () => ({ ok: true, chatId: crypto.randomUUID() }),
+    agent_create: async (sessionId) => state.sessions.some((session) => session.id === sessionId)
+      ? { ok: true, chatId: sessionId }
+      : { ok: false, error: '会话不存在' },
     agent_history: async (sessionId) => ({
       ok: true,
-      messages: sessionId === sid ? state.history : [],
+      messages: agentHistory.get(sessionId) || (sessionId === sid ? state.history : []),
       busy: false,
     }),
     agent_send: async (_session, text) => {
@@ -650,15 +654,16 @@
       return { ok: true };
     },
     agent_cancel: async () => ({ ok: true }),
-    agent_clear: async () => {
-      state.history = [];
+    agent_clear: async (sessionId) => {
+      agentHistory.set(sessionId, []);
       return { ok: true };
     },
     agent_load: async (sessionId, conversationId) => {
       const record = archiveRecords.find((item) => item.id === conversationId);
       if (!record) return { ok: false, error: '历史对话不存在' };
-      state.history = record.entries.map((entry) => ({ ...entry }));
-      return { ok: true, entries: state.history };
+      const entries = record.entries.map((entry) => ({ ...entry }));
+      agentHistory.set(sessionId, entries);
+      return { ok: true, entries };
     },
     conversation_list: async () => ({
       ok: true,

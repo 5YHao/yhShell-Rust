@@ -75,6 +75,7 @@
       fontFamily: 'Cascadia Mono, JetBrains Mono, Consolas, monospace',
       theme: 'dark',
       agentApproval: 'confirm',
+      systemPrompt: '',
       commandTimeout: 90,
       maxAgentSteps: 8,
       copyOnSelect: false,
@@ -108,7 +109,6 @@
     pollBusy: false,
     app: {},
     chatTabs: new Map(),
-    lastChatBySession: new Map(),
     chat: {
       sessionId: null,
       busy: false,
@@ -174,76 +174,135 @@
   }
 
   /* --------------------------------------------------------------- bridge */
-  let initAttempts = 0;
+  let startupStarted = false;
+  let startupBusy = false;
+  let startupMode = '';
   let uiBound = false;
 
-  /**
-   * Wire every control as soon as the DOM is ready — deliberately before and
-   * independently of the pywebview bridge.
-   *
-   * The bridge is missing whenever the page is opened outside the desktop app
-   * (plain browser, a stalled backend, a bootstrap that keeps failing).  While
-   * ``bindUI`` lived behind a successful ``bootstrap`` call the whole window
-   * stayed inert in those cases, so 新建连接 / 配置 AI 模型 did nothing at all.
-   * The handlers themselves are bridge-free: they open a dialog and only talk
-   * to the backend once the user submits it.
-   */
-  function ensureUI() {
-    if (uiBound) return;
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', ensureUI, { once: true });
-      return;
-    }
-    uiBound = true;
-    bindUI();
-    restorePanelState();
-    restoreView();
-    if (window.innerWidth < 1200) setPanelCollapsed(true);
-    updateWelcomeVisibility();
-  }
-
   function waitForBridge() {
-    ensureUI();
+    if (startupStarted) return;
+    startupStarted = true;
+    $('#startup-minimize').addEventListener('click', () => call('window_minimize'));
+    $('#startup-close').addEventListener('click', () => call('window_close'));
+    $('.startup-caption').addEventListener('mousedown', (event) => {
+      if (event.button === 0 && !event.target.closest('button')) call('window_drag');
+    });
+    $('#startup-form').addEventListener('submit', submitStartupPassword);
+    $('#startup-retry').addEventListener('click', checkStartup);
+
     let tries = 0;
     const poll = () => {
-      if (window.pywebview && window.pywebview.api) {
-        init();
-        return;
+      if (window.pywebview?.api || ++tries === 80) {
+        checkStartup();
+      } else {
+        setTimeout(poll, 150);
       }
-      tries += 1;
-      if (tries === 80) {
-        toast('无法连接到 Python 后端，界面仍可使用，但连接服务器会失败', 'error', 8000);
-      }
-      setTimeout(poll, tries < 80 ? 150 : 1000);
     };
     poll();
   }
 
-  async function init() {
-    if (state.booted) return;
-    state.booted = true;
-    let res;
+  function startupFailure(message) {
+    $('#startup-title').textContent = '无法进入应用';
+    $('#startup-description').textContent = '应用尚未解锁或初始化未完成。';
+    $('#startup-form').hidden = true;
+    $('#startup-error').textContent = message;
+    $('#startup-retry').hidden = false;
+  }
+
+  async function checkStartup() {
+    if (startupBusy || state.booted) return;
+    startupBusy = true;
+    $('#startup-error').textContent = '';
+    $('#startup-retry').hidden = true;
     try {
-      res = await call('bootstrap');
-      if (!res || !res.ok) throw new Error((res && res.error) || '初始化失败');
-      initAttempts = 0;
-      ensureUI();
-      applyBootstrap(res);
-      startPolling();
-      showChatEmpty(noSessionEmpty());
-      state.chat.sessionId = null;
-      updateComposerState();
-    } catch (err) {
-      state.booted = false;
-      ensureUI();
-      initAttempts += 1;
-      window.__yhErrors.push('init: ' + (err && err.stack ? err.stack : String(err)));
-      if (initAttempts <= 8) {
-        setTimeout(init, 250 + initAttempts * 150);
-      } else {
-        toast('初始化失败：' + (err && err.message ? err.message : err), 'error', 8000);
+      const res = await call('auth_status');
+      if (!res?.ok) throw new Error(res?.error || '无法检查应用密码状态');
+      if (res.status === 'unlocked') {
+        await init();
+        return;
       }
+      if (res.status !== 'setup' && res.status !== 'locked') throw new Error('应用密码状态无效');
+      startupMode = res.status;
+      const setup = startupMode === 'setup';
+      $('#startup-title').textContent = setup ? '设置应用密码' : '解锁应用';
+      $('#startup-description').textContent = setup
+        ? '设置至少 8 个字符的密码，下次打开应用时需要输入。'
+        : '输入应用密码以继续使用 yhShell-Rust。';
+      const password = $('#startup-password');
+      const confirmation = $('#startup-confirmation');
+      password.autocomplete = setup ? 'new-password' : 'current-password';
+      $('#startup-confirmation-field').hidden = !setup;
+      confirmation.disabled = !setup;
+      confirmation.required = setup;
+      $('#startup-submit').textContent = setup ? '设置并进入' : '解锁';
+      $('#startup-form').hidden = false;
+      password.focus();
+    } catch (err) {
+      startupFailure(err.message);
+    } finally {
+      startupBusy = false;
     }
+  }
+
+  async function submitStartupPassword(event) {
+    event.preventDefault();
+    if (startupBusy || state.booted || !startupMode) return;
+    const password = $('#startup-password');
+    const confirmation = $('#startup-confirmation');
+    const error = $('#startup-error');
+    const submit = $('#startup-submit');
+    const setup = startupMode === 'setup';
+    error.textContent = '';
+    if (setup && password.value !== confirmation.value) {
+      error.textContent = '两次输入的密码不一致';
+      confirmation.focus();
+      return;
+    }
+    startupBusy = true;
+    submit.disabled = true;
+    try {
+      const res = setup
+        ? await call('auth_setup', password.value, confirmation.value)
+        : await call('auth_unlock', password.value);
+      if (!res?.ok) {
+        error.textContent = res?.error || '应用密码验证失败';
+        if (!setup) password.value = '';
+        password.focus();
+        return;
+      }
+      $('#startup-form').reset();
+      $('#startup-form').hidden = true;
+      $('#startup-title').textContent = '正在进入应用';
+      $('#startup-description').textContent = '正在加载工作区…';
+      await init();
+    } catch (err) {
+      startupFailure(err.message);
+    } finally {
+      startupBusy = false;
+      submit.disabled = false;
+    }
+  }
+
+  async function init() {
+    const res = await call('bootstrap');
+    if (!res?.ok) throw new Error(res?.error || '初始化失败');
+    if (!uiBound) {
+      bindUI();
+      uiBound = true;
+      restorePanelState();
+      restoreView();
+      if (window.innerWidth < 1200) setPanelCollapsed(true);
+      updateWelcomeVisibility();
+    }
+    applyBootstrap(res);
+    showChatEmpty(noSessionEmpty());
+    state.chat.sessionId = null;
+    updateComposerState();
+    $('#startup-lock').hidden = true;
+    $('#app').hidden = false;
+    $('#app').inert = false;
+    state.booted = true;
+    startPolling();
   }
 
   function applyBootstrap(res) {
@@ -429,11 +488,11 @@
 
   function updateWindowTitle() {
     if (state.view !== 'terminal') {
-      call('set_title', `${state.view === 'hosts' ? '主机' : '指令集'} — yhShell`);
+      call('set_title', `${state.view === 'hosts' ? '主机' : '指令集'} — yhShell-Rust`);
       return;
     }
     const session = activeSession();
-    call('set_title', session ? `${session.info.name || session.info.host} — yhShell` : 'yhShell');
+    call('set_title', session ? `${session.info.name || session.info.host} — yhShell-Rust` : 'yhShell-Rust');
   }
 
   /* --------------------------------------------------------------- hosts */
@@ -504,7 +563,7 @@
       item.style.opacity = '';
     }
     if (!res.ok) {
-      toast(res.error || '连接失败', 'error', 7000);
+      showConnectionError(res.error, () => connectSavedHost(hostId, item));
       return;
     }
     if (res.hosts) {
@@ -801,7 +860,8 @@
       if (previous !== info.status) {
         if (info.status === 'error' && !session.closedNotified) {
           session.closedNotified = true;
-          toast(`${info.name || info.host} 连接失败：${info.error || '未知错误'}`, 'error', 8000);
+          if (previous === 'connecting') showSessionConnectionError(session, info.error);
+          else toast(`${info.name || info.host} 连接中断：${info.error || '未知错误'}`, 'error', 8000);
         }
         if (info.status === 'connected') {
           toast(`已连接到 ${info.username}@${info.host}`, 'success', 2200);
@@ -833,12 +893,14 @@
     }
   }
 
-  async function closeTab(groupId) {
+  async function closeTab(groupId, confirmed = false) {
     const group = state.terminalTabs.get(groupId);
     if (!group) return;
     const ids = [...group.members];
-    const ok = await confirmDialog('关闭终端标签', `确定关闭此标签及其中 ${ids.length} 个终端会话吗？`, '关闭');
-    if (!ok) return;
+    if (!confirmed) {
+      const ok = await confirmDialog('关闭终端标签', `确定关闭此标签及其中 ${ids.length} 个终端会话吗？`, '关闭');
+      if (!ok) return;
+    }
     for (const sid of ids) await closeSession(sid, true);
   }
 
@@ -870,7 +932,6 @@
     try { session.term.dispose(); } catch (_) { /* ignore */ }
     session.el.remove();
     state.sessions.delete(sid);
-    state.lastChatBySession.delete(sid);
     state.chatTabs.forEach((tab, id) => {
       if (tab.sshSessionId !== sid) return;
       if (tab.renderTimer) clearTimeout(tab.renderTimer);
@@ -892,7 +953,7 @@
         updateStatusbar();
         setChatSession(null);
         updateComposerState();
-        call('set_title', 'yhShell');
+        call('set_title', 'yhShell-Rust');
       }
     } else {
       updateSessionVisuals(session);
@@ -995,22 +1056,23 @@
   }
 
   async function reconnectSession(session) {
-    if (session.reconnecting) return;
+    if (session.reconnecting || state.sessions.get(session.id) !== session) return;
     if (session.status === 'connecting') {
       toast('正在连接，请稍候', 'info');
       return;
     }
     session.reconnecting = true;
     activateSession(session.id);
-    toast('正在重新连接…', 'info', 2200);
     try {
       const res = await call('reconnect_session', session.id, session.term.cols, session.term.rows);
-      if (!res || !res.ok) {
-        toast((res && res.error) || '重新连接失败，请按回车重试', 'error');
+      if (state.sessions.get(session.id) !== session) return;
+      if (!res?.ok) {
+        showSessionConnectionError(session, res?.error);
         return;
       }
-      if (state.sessions.get(session.id) !== session) return;
+      session.status = 'connecting';
       session.closedNotified = false;
+      updateSessionVisuals(session);
       handleSessions([res.session]);
     } finally {
       session.reconnecting = false;
@@ -1021,14 +1083,15 @@
     const source = state.sessions.get(sid);
     if (!source) return;
     const res = await call('duplicate_session', sid, source.term?.cols || 120, source.term?.rows || 32);
-    if (!res || !res.ok) {
-      toast((res && res.error) || '复制会话失败', 'error');
+    if (!res?.ok) {
+      showConnectionError(res?.error || '复制会话失败', () => duplicateSession(sid, splitDirection));
       return;
     }
     if (splitDirection) activateSession(sid);
     registerSession(res.session, !splitDirection, splitDirection ? source.groupId : null);
     if (splitDirection) setSplit([sid, res.session.id], splitDirection);
     activateSession(res.session.id);
+    return state.sessions.get(res.session.id);
   }
 
   function splitLeaves(node = state.splitLayout) {
@@ -2243,7 +2306,7 @@
   }
 
   function bindSuggestionButtons() {
-    $$('#chat .suggestion').forEach((button) => {
+    chatContainer().querySelectorAll('.suggestion').forEach((button) => {
       if (button.classList.contains('open-history')) return;
       button.addEventListener('click', () => {
         const input = $('#ai-input');
@@ -2270,60 +2333,39 @@
       }
       button.addEventListener('click', () => activateChatTab(tab));
       const item = el('div', 'ai-chat-tab-item');
-      const close = el('button', 'ai-chat-tab-close', '×');
-      close.type = 'button';
-      close.title = '关闭标签页';
-      close.setAttribute('aria-label', `关闭 ${tab.title || '新对话'}`);
-      close.addEventListener('click', (event) => {
-        event.stopPropagation();
-        closeChatTab(tab);
-      });
-      item.append(button, close);
+      item.appendChild(button);
+      if (tab.viewing || tab.sshSessionId) {
+        const close = el('button', 'ai-chat-tab-close', '×');
+        close.type = 'button';
+        close.title = tab.viewing ? '关闭历史预览' : '关闭对话及对应终端';
+        close.setAttribute('aria-label', close.title);
+        close.addEventListener('click', () => closeChatTab(tab));
+        item.appendChild(close);
+      }
       bar.appendChild(item);
     });
   }
 
   async function closeChatTab(tab) {
-    if (tab.closing || !state.chatTabs.has(tab.sessionId)) return;
-    tab.closing = true;
-    try {
-      const running = !tab.viewing && (tab.busy || tab.commandRunning ||
-        [...tab.toolCards.values()].some((view) => view.status === 'pending' || view.status === 'running'));
-      if (running) {
-        const confirmed = await confirmDialog('关闭会话', '此会话仍有任务运行或等待确认。关闭将停止该会话任务，已保存的历史记录不会删除。', '停止并关闭');
-        if (!confirmed) return;
-        const res = await call('agent_cancel', tab.sessionId);
-        if (!res.ok) {
-          toast(res.error || '停止会话失败', 'error');
-          return;
-        }
+    if (tab.closing || state.chatTabs.get(tab.sessionId) !== tab) return;
+    if (!tab.viewing) {
+      tab.closing = true;
+      try {
+        const ok = await confirmDialog('关闭 AI 对话', '关闭此对话也会关闭对应的终端并停止任务，已保存的历史记录不会删除。', '关闭对话及终端');
+        if (ok) await closeSession(tab.sshSessionId, true);
+      } finally {
+        tab.closing = false;
       }
-      const tabs = [...state.chatTabs.values()].filter((item) => item.sshSessionId === state.activeId && !item.viewing);
-      const index = tabs.indexOf(tab);
-      if (state.chat === tab) {
-        const next = tabs[index + 1] || tabs[index - 1];
-        if (next) activateChatTab(next);
-        else {
-          const session = activeSession();
-          if (session && session.status === 'connected') {
-            if (!await createChatTab(session)) return;
-          } else makeChatTab(null, null);
-        }
-      }
-      if (tab.renderTimer) clearTimeout(tab.renderTimer);
-      tab.loadToken += 1;
-      if (state.chatTabs.get(tab.sessionId) === tab) state.chatTabs.delete(tab.sessionId);
-      tab.node.remove();
-      renderChatTabs();
-      updateComposerState();
-    } finally {
-      tab.closing = false;
+      return;
     }
+    if (state.chat === tab) setChatSession(state.activeId);
+    state.chatTabs.delete(tab.sessionId);
+    tab.node.remove();
+    renderChatTabs();
   }
 
   function activateChatTab(tab) {
     if (tab.sshSessionId && tab.sshSessionId !== state.activeId && !tab.viewing) return;
-    if (tab.sshSessionId && !tab.viewing) state.lastChatBySession.set(tab.sshSessionId, tab.sessionId);
     if (state.chat === tab) {
       renderChatTabs();
       return;
@@ -2363,24 +2405,12 @@
       updateComposerState();
       return;
     }
-    const remembered = state.chatTabs.get(state.lastChatBySession.get(sid));
-    const existing = remembered && remembered.sshSessionId === sid && !remembered.viewing
-      ? remembered : [...state.chatTabs.values()].find((tab) => tab.sshSessionId === sid && !tab.viewing);
+    const existing = state.chatTabs.get(sid);
     if (existing) activateChatTab(existing);
     else {
       const tab = makeChatTab(sid, sid);
       if (sid) loadChatHistory(sid, tab.loadToken);
     }
-  }
-
-  async function createChatTab(session, title) {
-    const res = await call('agent_create', session.id);
-    if (!res.ok) {
-      toast(res.error || '创建会话失败', 'error');
-      return null;
-    }
-    if (!state.sessions.has(session.id)) return null;
-    return makeChatTab(res.chatId, session.id, title);
   }
 
   async function loadChatHistory(sid, token) {
@@ -3067,11 +3097,14 @@
     const connected = session && session.status === 'connected';
     const busy = state.chat.busy;
     const viewing = state.chat.viewing;
-    if (viewing) {
+    const clearing = state.chat.clearing;
+    $('#btn-ai-clear-current').disabled = !session || busy || Boolean(viewing || state.chat.loading || clearing);
+    if (viewing || state.chat.loading || clearing) {
       $('#btn-ai-send').classList.add('hidden');
       $('#btn-ai-stop').classList.add('hidden');
       $('#ai-input').disabled = true;
-      $('#composer-hint').textContent = '正在查看历史记录 · 可点上方「继续此对话」';
+      $('#composer-hint').textContent = viewing ? '正在查看历史记录 · 可点上方「继续此对话」'
+        : clearing ? '正在清空当前会话…' : '正在载入历史对话…';
       return;
     }
     $('#btn-ai-send').classList.toggle('hidden', busy);
@@ -3109,6 +3142,7 @@
       toast('还没有可用模型：请在「设置 → AI 模型」获取并勾选模型', 'error', 6000);
       return;
     }
+    if (state.chat.loading || state.chat.clearing) return;
     if (state.chat.busy) {
       toast('AI 正在回复中，请稍候或点击停止');
       return;
@@ -3142,10 +3176,49 @@
     if (state.chat.sessionId) await call('agent_cancel', state.chat.sessionId);
   }
 
-  async function clearChat() {
+  async function newChat() {
     const session = activeSession();
-    if (!session) return;
-    await createChatTab(session);
+    if (!session) {
+      toast('请先连接一台服务器', 'error');
+      return;
+    }
+    const button = $('#btn-ai-clear');
+    button.disabled = true;
+    try {
+      await duplicateSession(session.id);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function clearCurrentChat() {
+    const tab = state.chat;
+    if ($('#btn-ai-clear-current').disabled) return;
+    const confirmed = await confirmDialog('清空当前会话', '清空当前 AI 消息和上下文？终端连接、输入草稿和已保存的历史对话不会受影响。', '清空');
+    if (!confirmed || state.chat !== tab || $('#btn-ai-clear-current').disabled) return;
+
+    tab.clearing = true;
+    updateComposerState();
+    const res = await call('agent_clear', tab.sessionId);
+    tab.clearing = false;
+    updateComposerState();
+    if (state.chatTabs.get(tab.sessionId) !== tab) return;
+    if (!res.ok) {
+      toast(res.error || '清空当前会话失败', 'error');
+      return;
+    }
+
+    tab.loadToken += 1;
+    tab.title = '新对话';
+    delete tab.recordId;
+    tab.toolCards.clear();
+    withChat(tab, () => {
+      finalizeStreaming();
+      showChatEmpty(suggestionsEmpty());
+      bindSuggestionButtons();
+    });
+    renderChatTabs();
+    toast('已清空当前会话', 'success');
   }
 
   /* ------------------------------------------------------- history archive */
@@ -3302,6 +3375,7 @@
       scrollChat(true);
     }
     showChatBanner(record);
+    renderChatTabs();
     updateComposerState();
   }
 
@@ -3338,19 +3412,29 @@
       closeModal('history-modal');
       return;
     }
-    const tab = await createChatTab(session, record.title || '历史对话');
-    if (!tab) return;
+    closeModal('history-modal');
+    const target = await duplicateSession(session.id);
+    if (!target) return;
+    const tab = state.chatTabs.get(target.id);
+    tab.loadToken += 1;
+    tab.loading = true;
+    updateComposerState();
     const res = await call('agent_load', tab.sessionId, record.id);
+    tab.loading = false;
+    updateComposerState();
+    if (state.chatTabs.get(target.id) !== tab) return;
     if (!res.ok) {
       toast(res.error || '载入历史对话失败', 'error');
       return;
     }
     tab.recordId = record.id;
+    tab.title = record.title || '历史对话';
     withChat(tab, () => {
       chatContainer().innerHTML = '';
       (res.entries || []).forEach((entry) => appendHistoryEntry(entry, false));
+      scrollChat(true);
     });
-    closeModal('history-modal');
+    renderChatTabs();
     toast('已载入历史对话，可以继续提问', 'success');
   }
 
@@ -3418,13 +3502,20 @@
   }
 
   function closeModal(id) {
+    if (id === 'connection-error-modal') return settleConnectionError(false);
     if (id === 'auth-modal' && activeAuthChallenge) {
       const pending = activeAuthChallenge;
       activeAuthChallenge = null;
       answeredAuthChallenges.add(pending.id);
-      call('ssh_auth_respond', pending.sessionId, pending.id, null);
+      if (state.sessions.has(pending.sessionId)) closeSession(pending.sessionId, true);
+      else call('close_session', pending.sessionId);
     }
     if (id === 'auth-modal') $('#auth-fields').replaceChildren();
+    if (id === 'host-modal') $('#host-password').value = '';
+    hideModal(id);
+  }
+
+  function hideModal(id) {
     const node = document.getElementById(id);
     if (!node || node.classList.contains('hidden')) return;
     const wasTop = topModal() === node;
@@ -3471,6 +3562,63 @@
     }
   }
 
+  async function copyConnectionError(selector) {
+    const detail = $(selector);
+    if (!detail?.textContent) return;
+    try {
+      await navigator.clipboard.writeText(detail.textContent);
+      toast('已复制报错', 'success', 1200);
+    } catch (_) {
+      const selection = window.getSelection();
+      if (selection && detail.getClientRects().length) {
+        const range = document.createRange();
+        range.selectNodeContents(detail);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        toast('无法访问剪贴板，已选中报错，请按 Ctrl+C 复制', 'info');
+      }
+    }
+  }
+
+  const connectionErrors = [];
+  let activeConnectionError = null;
+
+  function showSessionConnectionError(session, error) {
+    showConnectionError(`${session.info.name || session.info.host}：${error || '未知错误'}`,
+      () => reconnectSession(session), session);
+  }
+
+  function showConnectionError(message, retry, session = null) {
+    connectionErrors.push({ message, retry, session });
+    showNextConnectionError();
+  }
+
+  function showNextConnectionError() {
+    if (activeConnectionError) return;
+    while (connectionErrors.length) {
+      const failure = connectionErrors.shift();
+      if (failure.session && state.sessions.get(failure.session.id) !== failure.session) continue;
+      activeConnectionError = failure;
+      $('#connection-error-text').textContent = failure.message || '未知错误';
+      $('#connection-error-cancel').textContent = failure.session ? '取消并关闭标签' : '取消';
+      openModal('connection-error-modal');
+      return;
+    }
+  }
+
+  async function settleConnectionError(retry) {
+    const failure = activeConnectionError;
+    if (!failure || $('#connection-error-modal').classList.contains('hidden')) return;
+    hideModal('connection-error-modal');
+    try {
+      if (retry) await failure.retry();
+      else if (failure.session) await closeTab(failure.session.groupId, true);
+    } finally {
+      activeConnectionError = null;
+      showNextConnectionError();
+    }
+  }
+
   /* ---------------------------------------------------------------- host UI */
   function setHostAuth(auth) {
     $$('#host-auth button').forEach((button) => {
@@ -3484,14 +3632,24 @@
     $('#host-mfa-hint').classList.toggle('hidden', !auth.endsWith('_mfa'));
   }
 
-  function openHostModal(host) {
+  let hostPasswordLoadVersion = 0;
+  async function openHostModal(host) {
+    const passwordLoadVersion = ++hostPasswordLoadVersion;
+    const password = $('#host-password');
+    const passwordHint = $('#host-password-hint');
     $('#host-form').reset();
+    password.type = 'password';
+    $('[data-toggle-password="host-password"]').textContent = '显示';
     $('#host-error').classList.add('hidden');
+    $('#host-test-result').classList.add('hidden');
+    $('#host-test').disabled = false;
+    $('#host-test').textContent = '测试连接';
     $('#host-id').value = '';
     $('#host-port').value = '22';
     $('#host-save').checked = true;
+    $('#host-skip-key-verification').checked = host?.skipHostKeyVerification === true;
     $('#host-save-line').classList.remove('hidden');
-    $('#host-password-hint').textContent = '';
+    passwordHint.textContent = '';
     $('#host-modal-title').textContent = '新建连接';
     $('#host-connect').textContent = '连接';
     setHostAuth('password');
@@ -3506,15 +3664,30 @@
       setHostAuth(host.auth || 'password');
       $('#host-connect').textContent = '保存并连接';
       $('#host-save-line').classList.add('hidden');
-      $('#host-password-hint').textContent = host.hasPassword ? '已保存密码，留空则保持不变' : '';
+      if (host.hasPassword) passwordHint.textContent = '正在加载已保存的密码…';
       if (host.hasPassphrase) $('#host-passphrase').placeholder = '已保存口令，留空则保持不变';
     }
     openModal('host-modal');
+    if (!host?.hasPassword) return;
+
+    let edited = false;
+    const markEdited = () => { edited = true; };
+    password.addEventListener('input', markEdited, { once: true });
+    const res = await call('reveal_secret', 'host-password', host.id);
+    password.removeEventListener('input', markEdited);
+    if (passwordLoadVersion !== hostPasswordLoadVersion
+      || $('#host-modal').classList.contains('hidden')) return;
+    if (res?.ok && res.value) {
+      if (!edited && !password.value) password.value = res.value;
+      passwordHint.textContent = '留空保存将保留原密码';
+    } else {
+      passwordHint.textContent = '无法读取已保存的密码，请重新输入';
+    }
   }
 
-  async function submitHostForm(event) {
-    event.preventDefault();
+  function readHostForm() {
     const error = $('#host-error');
+    $('#host-test-result').classList.add('hidden');
     error.classList.add('hidden');
     const hostId = $('#host-id').value;
     const activeAuth = $('#host-auth button.active');
@@ -3529,6 +3702,7 @@
       password: $('#host-password').value,
       keyPath: $('#host-keypath').value.trim(),
       passphrase: $('#host-passphrase').value,
+      skipHostKeyVerification: $('#host-skip-key-verification').checked,
     };
     if (!payload.host || !payload.username) {
       error.textContent = '请填写主机地址和用户名';
@@ -3546,10 +3720,45 @@
       error.classList.remove('hidden');
       return;
     }
+    return payload;
+  }
+
+  async function testHostConnection() {
+    const button = $('#host-test');
+    if (button.disabled || $('#host-connect').disabled || !$('#host-form').reportValidity()) return;
+    const payload = readHostForm();
+    if (!payload) return;
+    const modalVersion = hostPasswordLoadVersion;
+    const status = $('#host-test-status');
+    const copy = $('#host-test-copy');
+    button.disabled = true;
+    button.textContent = '测试中…';
+    status.textContent = '正在测试 SSH 连接…';
+    copy.classList.add('hidden');
+    $('#host-test-result').classList.remove('hidden');
+    const res = await call('test_ssh_connection', payload);
+    if (modalVersion !== hostPasswordLoadVersion) return;
+    button.disabled = false;
+    button.textContent = '测试连接';
+    if ($('#host-modal').classList.contains('hidden')) return;
+    status.textContent = res?.requiresInteraction
+      ? '服务器需要交互式认证，请点「连接」并按提示完成验证。'
+      : res?.ok ? 'SSH 连接测试成功' : `测试未通过：${res?.error || '未知错误'}`;
+    copy.classList.toggle('hidden', !!(res?.ok || res?.requiresInteraction));
+  }
+
+  async function submitHostForm(event) {
+    event.preventDefault();
     const button = $('#host-connect');
+    if (button.disabled || $('#host-test').disabled) return;
+    const payload = readHostForm();
+    if (!payload) return;
+    const hostId = payload.id;
+    const error = $('#host-error');
     button.disabled = true;
     button.textContent = '连接中…';
-    let res;
+    const request = hostId ? { hostId, cols: 120, rows: 32 }
+      : { profile: payload, save: $('#host-save').checked, cols: 120, rows: 32 };
     if (hostId) {
       const saved = await call('save_host', payload);
       if (!saved.ok) {
@@ -3563,29 +3772,26 @@
         state.hosts = saved.hosts;
         renderHosts();
       }
-      res = await call('connect', { hostId, cols: 120, rows: 32 });
-    } else {
-      res = await call('connect', {
-        profile: payload,
-        save: $('#host-save').checked,
-        cols: 120,
-        rows: 32,
-      });
     }
-    button.disabled = false;
-    button.textContent = hostId ? '保存并连接' : '连接';
-    if (!res.ok) {
-      error.textContent = res.error || '连接失败';
-      error.classList.remove('hidden');
-      return;
-    }
-    closeModal('host-modal');
-    if (res.hosts) {
-      state.hosts = res.hosts;
-      renderHosts();
-    }
-    registerSession(res.session);
-    setView('terminal');
+    const connect = async () => {
+      button.disabled = true;
+      button.textContent = '连接中…';
+      const res = await call('connect', request);
+      button.disabled = false;
+      button.textContent = hostId ? '保存并连接' : '连接';
+      if (!res.ok) {
+        showConnectionError(res.error, connect);
+        return;
+      }
+      closeModal('host-modal');
+      if (res.hosts) {
+        state.hosts = res.hosts;
+        renderHosts();
+      }
+      registerSession(res.session);
+      setView('terminal');
+    };
+    await connect();
   }
 
   /* --------------------------------------------------------------- updates */
@@ -3686,7 +3892,7 @@
     const node = el('div', 'toast update-toast');
     node.dataset.version = String(update.release?.version || update.latestVersion || '');
     node.setAttribute('role', 'status');
-    node.appendChild(el('span', '', 'yhShell 有新版本：' + node.dataset.version));
+    node.appendChild(el('span', '', 'yhShell-Rust 有新版本：' + node.dataset.version));
     const actions = el('div', 'update-actions');
     const view = el('button', 'btn small primary', '查看更新');
     view.type = 'button';
@@ -3773,6 +3979,7 @@
     $('#set-theme').value = settings.theme || 'dark';
     $('#set-fontsize').value = settings.fontSize || 13;
     $('#set-approval').value = settings.agentApproval || 'confirm';
+    $('#set-system-prompt').value = settings.systemPrompt || '';
     $('#set-timeout').value = settings.commandTimeout || 90;
     $('#set-steps').value = settings.maxAgentSteps || 8;
     $('#set-copyonselect').checked = Boolean(settings.copyOnSelect);
@@ -3860,6 +4067,7 @@
       theme: $('#set-theme').value,
       fontSize: Number($('#set-fontsize').value || 13),
       agentApproval: $('#set-approval').value,
+      systemPrompt: $('#set-system-prompt').value,
       commandTimeout: Number($('#set-timeout').value || 90),
       maxAgentSteps: Number($('#set-steps').value || 8),
       copyOnSelect: $('#set-copyonselect').checked,
@@ -3878,8 +4086,8 @@
     applyTheme(state.settings.theme);
     applyFontSize(Number(state.settings.fontSize) || 13);
     updateApprovalUI();
-    $('#settings-save-hint').textContent = '已保存';
-    setTimeout(() => { $('#settings-save-hint').textContent = ''; }, 1800);
+    $$('.settings-save-hint').forEach((hint) => { hint.textContent = '已保存'; });
+    setTimeout(() => { $$('.settings-save-hint').forEach((hint) => { hint.textContent = ''; }); }, 1800);
   }
 
   function applyModelState(res) {
@@ -4036,8 +4244,10 @@
 
   const picker = {
     models: [],
+    selected: new Set(),
     fetched: [],
     endpoint: '',
+    lastSync: 0,
   };
 
   function uniqueModels(values) {
@@ -4052,7 +4262,7 @@
     const total = picker.models.length;
     $('#model-count').textContent = total ? `共 ${total} 个模型` : '';
     $('#model-selected-count').textContent = total
-      ? `获取后自动全部加入（${total} 个），无需逐个勾选`
+      ? `已勾选 ${picker.selected.size} / ${total} 个模型，保存后仅启用勾选项`
       : '还没有模型；保存后这个供应商暂时不能用于对话';
     $('#model-pick-foot').classList.toggle('hidden', !total);
   }
@@ -4066,15 +4276,43 @@
     if (!picker.models.length) {
       box.classList.add('empty');
       box.appendChild(
-        el('p', 'picker-empty', '还没有模型。填好 Base URL 与 API Key 后点上方「获取模型」，上游模型会自动全部加入。')
+        el('p', 'picker-empty', '还没有模型。填好 Base URL 与 API Key 后点上方「获取模型」，再勾选需要使用的模型。')
       );
     } else if (!visible.length) {
       box.classList.add('empty');
       box.appendChild(el('p', 'picker-empty', '没有匹配的模型。'));
     } else {
       box.classList.remove('empty');
+      if (visible.length) {
+        const selectedVisible = visible.filter((id) => picker.selected.has(id)).length;
+        const head = el('label', 'model-option model-option-head');
+        const master = el('input');
+        master.type = 'checkbox';
+        master.checked = selectedVisible === visible.length;
+        master.indeterminate = selectedVisible > 0 && selectedVisible < visible.length;
+        master.addEventListener('change', () => {
+          visible.forEach((id) => {
+            if (master.checked) picker.selected.add(id);
+            else picker.selected.delete(id);
+          });
+          renderModelPicker();
+        });
+        head.appendChild(master);
+        head.appendChild(el('span', 'model-option-id', master.checked ? '取消全选' : '全选'));
+        head.title = '按当前搜索结果全选或取消全选';
+        box.appendChild(head);
+      }
       visible.forEach((id) => {
-        const row = el('div', 'model-option');
+        const row = el('label', 'model-option');
+        const checkbox = el('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = picker.selected.has(id);
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) picker.selected.add(id);
+          else picker.selected.delete(id);
+          updatePickerSummary();
+        });
+        row.appendChild(checkbox);
         row.appendChild(el('span', 'model-option-id', id));
         box.appendChild(row);
       });
@@ -4088,6 +4326,7 @@
       add.title = '上游没有返回这个模型时，可以手动加进来';
       add.addEventListener('click', () => {
         if (!picker.models.includes(rawFilter)) picker.models.push(rawFilter);
+        picker.selected.add(rawFilter);
         renderModelPicker();
       });
       box.appendChild(add);
@@ -4097,16 +4336,23 @@
 
   function resetPicker() {
     picker.models = [];
+    picker.selected = new Set();
     picker.fetched = [];
     picker.endpoint = '';
+    picker.lastSync = 0;
     $('#model-filter').value = '';
     $('#model-filter').classList.add('hidden');
-    $('#model-pick-hint').textContent = '点「获取模型」请求上游 /models；成功后全部模型自动加入，无需逐个勾选。';
+    $('#model-pick-hint').textContent = '点「获取模型」加载上游候选列表，勾选需要使用的模型后保存。';
     renderModelPicker();
   }
 
-  function openModelModal(provider) {
+  let modelKeyLoadVersion = 0;
+
+  async function openModelModal(provider) {
+    const keyLoadVersion = ++modelKeyLoadVersion;
     $('#model-form').reset();
+    $('#model-apikey').type = 'password';
+    $('[data-toggle-password="model-apikey"]').textContent = '显示';
     $('#model-error').classList.add('hidden');
     $('#model-id').value = '';
     $('#model-modal-title').textContent = '添加供应商';
@@ -4123,16 +4369,37 @@
       $('#model-temp').value = provider.temperature;
       $('#model-tokens').value = provider.maxTokens;
       $('#model-apikey-hint').textContent = provider.hasKey
-        ? `已保存 Key（${provider.keyHint}），留空则保持不变`
+        ? '正在加载已保存的 API Key…'
         : '还没有设置 API Key；本地 http 地址可以留空';
       picker.models = uniqueModels([...provider.modelOptions, ...provider.models]);
+      picker.selected = new Set(provider.models);
+      picker.lastSync = provider.lastSync || 0;
       if (picker.models.length) {
         $('#model-filter').classList.remove('hidden');
-        $('#model-pick-hint').textContent = `当前保存了 ${picker.models.length} 个模型；重新「获取模型」会以上游列表整体刷新。`;
+        $('#model-pick-hint').textContent = '勾选需要使用的模型；重新「获取模型」仅刷新候选列表，保留已勾选项。';
       }
       renderModelPicker();
     }
     openModal('model-modal');
+    if (provider && provider.hasKey) {
+      const input = $('#model-apikey');
+      let edited = false;
+      const markEdited = () => { edited = true; };
+      input.addEventListener('input', markEdited);
+      const res = await call('reveal_secret', 'provider', provider.id);
+      input.removeEventListener('input', markEdited);
+      if (keyLoadVersion !== modelKeyLoadVersion
+        || $('#model-modal').classList.contains('hidden')
+        || $('#model-id').value !== provider.id) return;
+      if (res && res.ok && res.value) {
+        if (!edited) input.value = res.value;
+        $('#model-apikey-hint').textContent = edited
+          ? '已修改 API Key，保存后生效'
+          : '已加载保存的 API Key，可直接修改';
+      } else {
+        $('#model-apikey-hint').textContent = '已保存的 API Key 加载失败；留空保存仍会保留原 Key';
+      }
+    }
   }
 
   async function fetchProviderModels() {
@@ -4164,12 +4431,12 @@
     const fetched = res.models || [];
     picker.fetched = fetched;
     picker.endpoint = res.endpoint || '';
-    // The upstream catalogue is the truth: take it whole, no manual selection.
-    picker.models = fetched.slice();
+    picker.models = uniqueModels([...fetched, ...picker.selected]);
+    picker.lastSync = Math.floor(Date.now() / 1000);
     $('#model-filter').classList.remove('hidden');
     $('#model-pick-hint').textContent = res.endpoint
-      ? `${res.message || '获取成功'}（${res.endpoint}）· 已全部加入`
-      : `${res.message || '获取成功'} · 已全部加入`;
+      ? `${res.message || '获取成功'}（${res.endpoint}）· 请勾选需要使用的模型`
+      : `${res.message || '获取成功'} · 请勾选需要使用的模型`;
     renderModelPicker();
     toast(`已从上游同步 ${fetched.length} 个模型`, 'success', 3200);
   }
@@ -4191,7 +4458,7 @@
       error.classList.remove('hidden');
       return;
     }
-    const models = uniqueModels(picker.models);
+    const models = picker.models.filter((id) => picker.selected.has(id));
     const payload = {
       id: id || '',
       name,
@@ -4200,8 +4467,8 @@
       temperature: Number($('#model-temp').value || 0.3),
       maxTokens: Number($('#model-tokens').value || 2048),
       models,
-      modelOptions: models,
-      lastSync: models.length ? Math.floor(Date.now() / 1000) : 0,
+      modelOptions: picker.models,
+      lastSync: picker.lastSync,
     };
     const res = await call('save_provider', payload);
     if (!res || !res.ok) {
@@ -4215,7 +4482,7 @@
     renderModels();
     updateComposerState();
     if (models.length) toast(id ? `供应商已更新（${models.length} 个模型）` : `供应商已添加（${models.length} 个模型）`, 'success');
-    else toast('供应商已保存，但还没有模型；点「获取模型」即可自动加入', 'info', 5000);
+    else toast('供应商已保存，但尚未启用模型；请获取模型并勾选后保存', 'info', 5000);
   }
 
   function applyPreset(key) {
@@ -4320,6 +4587,7 @@
     bindAiDivider();
     bindTabWheelScroll($('#tabbar'), $('#tabs'));
     bindTabWheelScroll($('#ai-chat-tabs'));
+    bindTabWheelScroll($('#quick-items'));
     $('#btn-new-host').addEventListener('click', () => openHostModal(null));
     $('#side-nav').addEventListener('click', async (event) => {
       const item = event.target.closest('.menu-item');
@@ -4341,6 +4609,8 @@
     $('#btn-tab-new').addEventListener('click', () => openHostModal(null));
     $('#btn-settings').addEventListener('click', () => openSettings('general'));
     $('#host-form').addEventListener('submit', submitHostForm);
+    $('#host-test').addEventListener('click', testHostConnection);
+    $('#host-test-copy').addEventListener('click', () => copyConnectionError('#host-test-status'));
     $('#btn-pick-key').addEventListener('click', async () => {
       const res = await call('pick_key_file');
       if (res.ok && res.path) $('#host-keypath').value = res.path;
@@ -4379,6 +4649,7 @@
     });
     $('#btn-toggle-theme').addEventListener('click', toggleTheme);
     $('#btn-save-settings').addEventListener('click', saveSettings);
+    $('#btn-save-model-settings').addEventListener('click', saveSettings);
     $('#btn-check-updates').addEventListener('click', checkUpdates);
     $('#set-update-auto').addEventListener('change', saveUpdateAutoCheck);
     $('#btn-update-download').addEventListener('click', () => updateReleaseAction(false));
@@ -4417,6 +4688,8 @@
     $('#transfer-close').addEventListener('click', dismissTransfer);
     $('#confirm-cancel').addEventListener('click', () => settleConfirm(false));
     $('#confirm-ok').addEventListener('click', () => settleConfirm(true));
+    $('#connection-error-copy').addEventListener('click', () => copyConnectionError('#connection-error-text'));
+    $('#connection-error-retry').addEventListener('click', () => settleConnectionError(true));
 
     $('#ai-approval-select').addEventListener('change', async (event) => {
       const value = event.target.value;
@@ -4431,7 +4704,8 @@
 
     $('#btn-ai-send').addEventListener('click', sendAgentMessage);
     $('#btn-ai-stop').addEventListener('click', stopAgent);
-    $('#btn-ai-clear').addEventListener('click', clearChat);
+    $('#btn-ai-clear').addEventListener('click', newChat);
+    $('#btn-ai-clear-current').addEventListener('click', clearCurrentChat);
     $('#btn-ai-history').addEventListener('click', openHistory);
     $('#btn-banner-continue').addEventListener('click', () => {
       if (state.chat.viewing) continueConversation(state.chat.viewing);
@@ -4739,10 +5013,9 @@
     if (event && event.message) console.error(event.message);
   });
 
-  window.addEventListener('pywebviewready', () => {
-    if (!state.booted) init();
-  });
-
-  document.addEventListener('DOMContentLoaded', waitForBridge);
-  if (document.readyState !== 'loading') waitForBridge();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', waitForBridge, { once: true });
+  } else {
+    waitForBridge();
+  }
 })();

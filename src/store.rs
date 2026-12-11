@@ -62,10 +62,11 @@ fn names(v: &Value) -> Value {
     json!(out)
 }
 fn default_settings() -> Value {
-    json!({"fontSize":13,"fontFamily":"Cascadia Mono, JetBrains Mono, Consolas, monospace","theme":"dark","agentApproval":"confirm","commandTimeout":90,"maxAgentSteps":8,"copyOnSelect":false,"terminalHighlight":true,"terminalHighlightRules":{"error":true,"warning":true,"success":true,"address":true},"modelSyncHours":24,"updateAutoCheck":true,"updateIgnoredVersion":"","zmodemConfirm":false,"zmodemDownloadDir":"","zmodemOverwrite":false})
+    json!({"fontSize":13,"fontFamily":"Cascadia Mono, JetBrains Mono, Consolas, monospace","theme":"dark","agentApproval":"confirm","systemPrompt":"","commandTimeout":90,"maxAgentSteps":8,"copyOnSelect":false,"terminalHighlight":true,"terminalHighlightRules":{"error":true,"warning":true,"success":true,"address":true},"modelSyncHours":24,"updateAutoCheck":true,"updateIgnoredVersion":"","zmodemConfirm":false,"zmodemDownloadDir":"","zmodemOverwrite":false})
 }
 fn normalize_settings(v: &Value) -> Value {
     let mut out = default_settings();
+    out["systemPrompt"] = json!(s(&v["systemPrompt"]).trim().chars().take(16000).collect::<String>());
     for (key, d, min, max) in [
         ("fontSize", 13, 9, 28),
         ("commandTimeout", 90, 10, 900),
@@ -203,12 +204,12 @@ pub fn protect(secret: &str) -> Result<String, String> {
     }
 }
 pub fn unprotect(token: &str) -> String {
+    try_unprotect(token).unwrap_or_default()
+}
+
+fn try_unprotect(token: &str) -> Option<String> {
     if let Some(raw) = token.strip_prefix("b64:") {
-        return B64
-            .decode(raw)
-            .ok()
-            .and_then(|x| String::from_utf8(x).ok())
-            .unwrap_or_default();
+        return B64.decode(raw).ok().and_then(|x| String::from_utf8(x).ok());
     }
     if let Some(_raw) = token.strip_prefix("dpapi:") {
         #[cfg(windows)]
@@ -216,12 +217,26 @@ pub fn unprotect(token: &str) -> String {
             .decode(_raw)
             .ok()
             .and_then(|x| dpapi(&x, true).ok())
-            .and_then(|x| String::from_utf8(x).ok())
-            .unwrap_or_default();
+            .and_then(|x| String::from_utf8(x).ok());
         #[cfg(not(windows))]
-        return String::new();
+        return None;
     }
-    token.to_owned()
+    Some(token.to_owned())
+}
+
+fn host_auth_secret(profile: &Value) -> Option<&'static str> {
+    match s(&profile["auth"]) {
+        "none" | "agent" => None,
+        "key" | "key_mfa" => Some("passphrase"),
+        _ => Some("password"),
+    }
+}
+
+fn host_secret(profile: &Value, key: &str) -> Result<String, String> {
+    try_unprotect(s(&profile[key])).ok_or_else(|| {
+        let label = if key == "password" { "登录密码" } else { "私钥密码" };
+        format!("无法读取已保存的{label}，请编辑主机并重新输入")
+    })
 }
 
 pub struct Store {
@@ -305,7 +320,7 @@ impl Store {
             }
             let hid = clean(&p["id"], 40);
             let name = clean(&p["name"], 80);
-            hosts.push(json!({"id":if hid.is_empty(){id()}else{hid},"name":if name.is_empty(){host.clone()}else{name},"host":host,"port":integer(&p["port"],22,1,65535),"username":clean(&p["username"],80),"auth":auth(&p["auth"]),"password":s(&p["password"]),"keyPath":clean(&p["keyPath"],500),"passphrase":s(&p["passphrase"]),"lastUsed":integer(&p["lastUsed"],0,0,i64::MAX)}))
+            hosts.push(json!({"id":if hid.is_empty(){id()}else{hid},"name":if name.is_empty(){host.clone()}else{name},"host":host,"port":integer(&p["port"],22,1,65535),"username":clean(&p["username"],80),"auth":auth(&p["auth"]),"password":s(&p["password"]),"keyPath":clean(&p["keyPath"],500),"passphrase":s(&p["passphrase"]),"skipHostKeyVerification":p["skipHostKeyVerification"].as_bool().unwrap_or(false),"lastUsed":integer(&p["lastUsed"],0,0,i64::MAX)}))
         }
         data["hosts"] = json!(hosts);
         let mut providers = vec![];
@@ -423,16 +438,35 @@ impl Store {
             None => json!({"providerId":"","model":""}),
         };
     }
-    pub fn host_profile(&self, id: &str) -> Result<Value, String> {
-        let mut p = arr(&self.data["hosts"])
+    fn saved_host(&self, id: &str) -> Result<&Value, String> {
+        arr(&self.data["hosts"])
             .iter()
             .find(|p| p["id"] == id)
-            .cloned()
-            .ok_or("主机不存在")?;
+            .ok_or_else(|| "主机不存在".into())
+    }
+    pub fn host_profile(&self, id: &str) -> Result<Value, String> {
+        let mut p = self.saved_host(id)?.clone();
+        let selected = host_auth_secret(&p);
         for key in ["password", "passphrase"] {
-            p[key] = json!(unprotect(s(&p[key])))
+            p[key] = if selected == Some(key) {
+                json!(host_secret(&p, key)?)
+            } else {
+                json!("")
+            };
         }
         Ok(p)
+    }
+    pub fn fill_host_test_secret(&self, id: &str, profile: &mut Value) -> Result<(), String> {
+        let saved = self.saved_host(id)?;
+        if let Some(key) = host_auth_secret(profile) {
+            if s(&profile[key]).is_empty()
+                && ["host", "port", "username"].iter().all(|&k| profile[k] == saved[k])
+                && (key != "passphrase" || profile["keyPath"] == saved["keyPath"])
+            {
+                profile[key] = json!(host_secret(saved, key)?);
+            }
+        }
+        Ok(())
     }
     pub fn provider_key(&self, id: &str) -> Result<String, String> {
         arr(&self.data["providers"])
@@ -504,8 +538,8 @@ impl Store {
             .iter()
             .map(|p| {
                 let mut p = p.clone();
-                p["hasPassword"] = json!(!unprotect(s(&p["password"])).is_empty());
-                p["hasPassphrase"] = json!(!unprotect(s(&p["passphrase"])).is_empty());
+                p["hasPassword"] = json!(!s(&p["password"]).is_empty());
+                p["hasPassphrase"] = json!(!s(&p["passphrase"]).is_empty());
                 p.as_object_mut().unwrap().remove("password");
                 p.as_object_mut().unwrap().remove("passphrase");
                 p
@@ -513,7 +547,7 @@ impl Store {
             .collect();
         hosts.sort_by_key(|p| std::cmp::Reverse(p["lastUsed"].as_u64().unwrap_or(0)));
         let active = &self.data["activeModel"];
-        json!({"settings":self.settings(),"models":models,"providers":providers,"hosts":hosts,"activeModelId":if s(&active["providerId"]).is_empty(){String::new()}else{format!("{}::{}",s(&active["providerId"]),s(&active["model"]))},"appName":"yhShell","configDir":self.directory})
+        json!({"settings":self.settings(),"models":models,"providers":providers,"hosts":hosts,"activeModelId":if s(&active["providerId"]).is_empty(){String::new()}else{format!("{}::{}",s(&active["providerId"]),s(&active["model"]))},"appName":"yhShell-Rust","configDir":self.directory})
     }
     pub fn snippets(&self) -> Value {
         merged_groups(&self.data["snippets"])
@@ -583,7 +617,7 @@ impl Store {
                             Ok(s(&existing[key]).to_owned())
                         }
                     };
-                    let profile = json!({"id":hid,"name":if name.is_empty(){format!("{user}@{host}")}else{name},"host":host,"port":integer(&p["port"],22,1,65535),"username":user,"auth":auth(&p["auth"]),"password":secret("password")?,"passphrase":secret("passphrase")?,"keyPath":clean(&p["keyPath"],500),"lastUsed":existing.get("lastUsed").cloned().unwrap_or_else(||integer(&p["lastUsed"],0,0,i64::MAX))});
+                    let profile = json!({"id":hid,"name":if name.is_empty(){format!("{user}@{host}")}else{name},"host":host,"port":integer(&p["port"],22,1,65535),"username":user,"auth":auth(&p["auth"]),"password":secret("password")?,"passphrase":secret("passphrase")?,"keyPath":clean(&p["keyPath"],500),"skipHostKeyVerification":p["skipHostKeyVerification"].as_bool().unwrap_or(false),"lastUsed":existing.get("lastUsed").cloned().unwrap_or_else(||integer(&p["lastUsed"],0,0,i64::MAX))});
                     if let Some(i) = idx {
                         list[i] = profile
                     } else {
@@ -659,14 +693,8 @@ impl Store {
                                 s(&item).split_once("::").map(|x| x.0).unwrap_or(s(&item)),
                             )
                             .unwrap_or_default(),
-                        "host-password" => self
-                            .host_profile(s(&item))
-                            .map(|h| s(&h["password"]).to_owned())
-                            .unwrap_or_default(),
-                        "host-passphrase" => self
-                            .host_profile(s(&item))
-                            .map(|h| s(&h["passphrase"]).to_owned())
-                            .unwrap_or_default(),
+                        "host-password" => host_secret(self.saved_host(s(&item))?, "password")?,
+                        "host-passphrase" => host_secret(self.saved_host(s(&item))?, "passphrase")?,
                         _ => String::new(),
                     };
                     return Ok(json!({"ok":true,"value":value}));
@@ -854,9 +882,10 @@ impl Store {
             .iter_mut()
             .find(|p| p["id"] == pid)
             .ok_or("供应商不存在")?;
-        let changed = p["models"] != refreshed;
-        p["models"] = refreshed.clone();
+        let previous_options = p["modelOptions"].clone();
         p["modelOptions"] = refreshed;
+        join_options(p);
+        let changed = p["modelOptions"] != previous_options;
         p["lastSync"] = json!(last_sync.unwrap_or_else(now));
         self.fix_active();
         self.persist()?;
@@ -1046,6 +1075,23 @@ mod tests {
         Store::from_directory(env::temp_dir().join(format!("yhshell-test-{}", id()))).unwrap()
     }
     #[test]
+    fn host_key_verification_opt_out_is_explicit_and_persisted() {
+        let mut st = store();
+        let mut profile = json!({"host":"localhost", "username":"test", "auth":"none"});
+        let saved = st.dispatch("save_host", &[profile.clone()]).unwrap().unwrap();
+        let host_id = saved["hostId"].as_str().unwrap();
+        assert_eq!(st.host_profile(host_id).unwrap()["skipHostKeyVerification"], false);
+        profile["id"] = json!(host_id);
+        profile["skipHostKeyVerification"] = json!(true);
+        st.dispatch("save_host", &[profile.clone()]).unwrap().unwrap();
+        let reloaded = Store::from_directory(st.directory.clone()).unwrap();
+        assert_eq!(reloaded.host_profile(host_id).unwrap()["skipHostKeyVerification"], true);
+        profile["skipHostKeyVerification"] = json!(false);
+        st.dispatch("save_host", &[profile]).unwrap().unwrap();
+        assert_eq!(st.host_profile(host_id).unwrap()["skipHostKeyVerification"], false);
+        fs::remove_dir_all(st.directory).unwrap();
+    }
+    #[test]
     fn legacy_models_migrate_without_reencrypt() {
         let raw = json!({"version":1,"models":[{"id":"one","name":"旧供应商","baseUrl":"https://example.com/v1","model":"alpha","apiKey":"b64:c2VjcmV0"},{"id":"two","baseUrl":"https://example.com/v1","model":"beta","apiKey":"b64:c2VjcmV0"}],"activeModelId":"two"});
         let normalized = Store::normalize(&raw);
@@ -1109,6 +1155,18 @@ mod tests {
         assert_eq!(s["terminalHighlightRules"]["error"], false);
     }
     #[test]
+    fn system_prompt_settings() {
+        assert_eq!(normalize_settings(&json!({}))["systemPrompt"], "");
+        assert_eq!(normalize_settings(&json!({"systemPrompt": null}))["systemPrompt"], "");
+        let prompt = "使用中文回答。\n优先给出排查步骤。";
+        let settings = normalize_settings(&json!({"systemPrompt": prompt}));
+        assert_eq!(settings["systemPrompt"], prompt);
+        assert_eq!(normalize_settings(&settings)["systemPrompt"], prompt);
+        assert_eq!(normalize_settings(&json!({"systemPrompt": "  \n  "}))["systemPrompt"], "");
+        let long = normalize_settings(&json!({"systemPrompt": "中".repeat(16001)}));
+        assert_eq!(s(&long["systemPrompt"]).chars().count(), 16000);
+    }
+    #[test]
     fn snippets_complete_and_render() {
         let groups = merged_groups(&json!({}));
         assert_eq!(
@@ -1143,6 +1201,24 @@ mod tests {
                 .unwrap()
                 .starts_with(if cfg!(windows) { "dpapi:" } else { "b64:" })
         );
+        fs::remove_dir_all(st.directory).unwrap();
+    }
+    #[test]
+    fn unreadable_host_password_can_be_replaced() {
+        let mut st = store();
+        st.data["hosts"] = json!([{"id":"host","host":"localhost","port":22,"username":"test",
+            "auth":"password","password":"dpapi:!invalid!","passphrase":"dpapi:!unused!"}]);
+        assert_eq!(st.public_state()["hosts"][0]["hasPassword"], true);
+        assert!(st.host_profile("host").unwrap_err().contains("重新输入"));
+        let mut test = json!({"host":"localhost","port":22,"username":"test","auth":"password"});
+        assert!(st.fill_host_test_secret("host", &mut test).is_err());
+        test["password"] = json!(" 密码 ");
+        st.fill_host_test_secret("host", &mut test).unwrap();
+        assert_eq!(test["password"], " 密码 ");
+
+        test["id"] = json!("host");
+        st.dispatch("save_host", &[test]).unwrap().unwrap();
+        assert_eq!(st.host_profile("host").unwrap()["password"], " 密码 ");
         fs::remove_dir_all(st.directory).unwrap();
     }
     #[test]

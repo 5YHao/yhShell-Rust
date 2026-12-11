@@ -1175,13 +1175,13 @@
   {
     "id": "transfer",
     "name": "文件传输",
-    "description": "yhShell 内置的 ZMODEM（rz / sz）",
+    "description": "yhShell-Rust 内置的 ZMODEM（rz / sz）",
     "items": [
       {
         "id": "transfer-download",
         "name": "下载文件到本地",
         "command": "sz <文件路径>",
-        "note": "远端执行，yhShell 自动接收",
+        "note": "远端执行，yhShell-Rust 自动接收",
         "variables": [
           "文件路径"
         ],

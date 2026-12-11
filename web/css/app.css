@@ -77,7 +77,48 @@ button, input, select, textarea {
 
 button { cursor: pointer; }
 
-.hidden { display: none !important; }
+.hidden, #app[hidden], #startup-lock [hidden] { display: none !important; }
+
+#startup-lock:not([hidden]) {
+  display: grid;
+  place-items: center;
+  height: 100vh;
+  padding: 40px 20px 20px;
+  background: radial-gradient(ellipse at 50% 0%, var(--bg-elev-2), var(--bg) 65%);
+}
+.startup-caption {
+  position: absolute;
+  inset: 0 0 auto;
+  display: flex;
+  justify-content: flex-end;
+  height: 40px;
+  font-size: 19px;
+}
+.startup-card {
+  width: min(100%, 390px);
+  padding: 28px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow);
+}
+.startup-brand { margin: 9px 0; color: var(--accent); font-weight: 600; }
+.startup-card h1 { margin: 0; color: var(--text-strong); font-size: 23px; }
+#startup-description { margin: 8px 0 18px; line-height: 1.5; }
+#startup-form label { display: block; margin-bottom: 6px; }
+#startup-form input {
+  width: 100%;
+  margin-bottom: 14px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-input);
+}
+#startup-form input:focus { outline: 1px solid var(--accent); }
+#startup-submit, #startup-retry { width: 100%; justify-content: center; }
+#startup-error { color: var(--red); margin: 10px 0 0; line-height: 1.5; }
+#startup-error:empty { display: none; }
+#startup-retry { margin-top: 12px; }
 .muted { color: var(--muted); font-weight: 400; }
 .mono { font-family: var(--mono); }
 
@@ -908,8 +949,8 @@ kbd {
 .ai-resizing .terminal-area { pointer-events: none; }
 .ai-resizing .ai-panel { transition: none; }
 .ai-panel {
-  width: var(--ai-panel-width, 388px);
-  flex: 0 0 var(--ai-panel-width, 388px);
+  width: var(--ai-panel-width, 460px);
+  flex: 0 0 var(--ai-panel-width, 460px);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -1485,6 +1526,28 @@ kbd {
 .field input::placeholder { color: var(--muted-dim); }
 .field-hint { margin: 6px 0 0; font-size: 10.5px; color: var(--muted-dim); line-height: 1.5; }
 
+#set-system-prompt {
+  display: block;
+  width: 100%;
+  min-height: 7rem;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.6;
+  resize: vertical;
+  user-select: text;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+#set-system-prompt::placeholder { color: var(--muted); }
+#set-system-prompt:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(91, 157, 255, 0.12);
+}
+
 .input-with-btn { display: flex; gap: 6px; }
 .input-with-btn input { flex: 1; min-width: 0; }
 
@@ -1531,6 +1594,21 @@ kbd {
   line-height: 1.5;
   user-select: text;
 }
+
+.connection-error-detail {
+  user-select: text;
+  cursor: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.host-test-result {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.host-test-result p { flex: 1; min-width: 0; }
+.host-test-result button { flex: none; }
 
 .modal-actions {
   display: flex;
@@ -1641,6 +1719,28 @@ kbd {
   color: var(--muted);
   user-select: none;
 }
+label.model-option { cursor: pointer; }
+.model-option input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  appearance: auto;
+  accent-color: var(--accent);
+}
+.model-option-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-input);
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 6px 6px 0 0;
+  padding-bottom: 4px;
+  color: var(--muted-dim);
+}
 .model-option-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-option-add {
   width: 100%;
@@ -1747,7 +1847,7 @@ kbd {
 
 @media (max-width: 1180px) {
   #app { grid-template-columns: 218px minmax(0, 1fr); }
-  .ai-panel { width: var(--ai-panel-width, 344px); flex-basis: var(--ai-panel-width, 344px); }
+  .ai-panel { width: var(--ai-panel-width, 400px); flex-basis: var(--ai-panel-width, 400px); }
 }
 
 /* ------------------------------------------------------------ small fixes */
@@ -1763,8 +1863,6 @@ kbd {
 .toast.info { border-color: var(--border); }
 
 #status-fingerprint { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.toast { pointer-events: none; }
 
 /* Version updates stay nonmodal until the user chooses to view About. */
 .update-panel { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border-soft); }
