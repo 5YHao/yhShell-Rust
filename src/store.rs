@@ -62,7 +62,7 @@ fn names(v: &Value) -> Value {
     json!(out)
 }
 fn default_settings() -> Value {
-    json!({"fontSize":13,"fontFamily":"Cascadia Mono, JetBrains Mono, Consolas, monospace","theme":"dark","agentApproval":"confirm","systemPrompt":"","commandTimeout":90,"maxAgentSteps":8,"copyOnSelect":false,"terminalHighlight":true,"terminalHighlightRules":{"error":true,"warning":true,"success":true,"address":true},"modelSyncHours":24,"updateAutoCheck":true,"updateIgnoredVersion":"","zmodemConfirm":false,"zmodemDownloadDir":"","zmodemOverwrite":false})
+    json!({"fontSize":13,"fontFamily":"Cascadia Mono, JetBrains Mono, Consolas, monospace","theme":"dark","agentApproval":"confirm","systemPrompt":"","commandTimeout":90,"maxAgentSteps":30,"copyOnSelect":false,"terminalHighlight":true,"terminalHighlightRules":{"error":true,"warning":true,"success":true,"address":true},"modelSyncHours":24,"updateAutoCheck":true,"updateIgnoredVersion":"","zmodemConfirm":false,"zmodemDownloadDir":"","zmodemOverwrite":false})
 }
 fn normalize_settings(v: &Value) -> Value {
     let mut out = default_settings();
@@ -70,7 +70,7 @@ fn normalize_settings(v: &Value) -> Value {
     for (key, d, min, max) in [
         ("fontSize", 13, 9, 28),
         ("commandTimeout", 90, 10, 900),
-        ("maxAgentSteps", 8, 1, 30),
+        ("maxAgentSteps", 30, 1, 30),
         ("modelSyncHours", 24, 0, 720),
     ] {
         out[key] = integer(&v[key], d, min, max)

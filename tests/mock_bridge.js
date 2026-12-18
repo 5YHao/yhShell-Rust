@@ -5,7 +5,7 @@
     theme: 'dark',
     agentApproval: 'safe',
     commandTimeout: 90,
-    maxAgentSteps: 8,
+    maxAgentSteps: 30,
     copyOnSelect: false,
     modelSyncHours: 24,
     zmodemConfirm: true,
@@ -346,6 +346,7 @@
   const tick = (fn, ms) => setTimeout(fn, ms);
   let toolResolved = false;
   const agentHistory = new Map();
+  let agentCreateCount = 0;
 
   function pushEvent(event) {
     state.events.push(event);
@@ -637,9 +638,13 @@
       return { ok: true, snippets: mergedSnippets() };
     },
     open_folder: async () => ({ ok: true }),
-    agent_create: async (sessionId) => state.sessions.some((session) => session.id === sessionId)
-      ? { ok: true, chatId: sessionId }
-      : { ok: false, error: '会话不存在' },
+    agent_create: async (sessionId) => {
+      if (!state.sessions.some((session) => session.id === sessionId)) {
+        return { ok: false, error: '会话不存在' };
+      }
+      agentCreateCount += 1;
+      return { ok: true, chatId: `chat-${agentCreateCount}` };
+    },
     agent_history: async (sessionId) => ({
       ok: true,
       messages: agentHistory.get(sessionId) || (sessionId === sid ? state.history : []),

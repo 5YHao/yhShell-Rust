@@ -46,7 +46,12 @@ fn run() -> Result<(), String> {
             c.hex(0, [0; 4])?;
             let first = c.wait(&[1], 20)?;
             let paths = args[2..].iter().map(PathBuf::from).collect::<Vec<_>>();
-            zmodem::send(&mut c, first, &paths, |_| {})
+            let skipped = zmodem::send(&mut c, first, &paths, |_| {})?;
+            if skipped.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("远端跳过了文件：{}", skipped.join("、")))
+            }
         }
         _ => Err("mode must be send or recv".into()),
     }

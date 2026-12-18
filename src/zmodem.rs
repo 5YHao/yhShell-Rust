@@ -93,10 +93,14 @@ impl Link {
         c.notify_all();
     }
     pub fn cancel(&self) {
-        let _ = (self.writer)(ABORT.to_vec());
         let (m, c) = &*self.inner;
         m.lock().unwrap().cancelled = true;
         c.notify_all();
+    }
+    pub fn abort(&self) {
+        if !self.inner.0.lock().unwrap().eof {
+            let _ = (self.writer)(ABORT.to_vec());
+        }
     }
     pub fn write(&self, b: Vec<u8>) -> Result<()> {
         if self.inner.0.lock().unwrap().cancelled {
@@ -547,14 +551,15 @@ pub fn send(
     first: Header,
     paths: &[PathBuf],
     mut progress: impl FnMut(Progress),
-) -> Result<()> {
+) -> Result<Vec<String>> {
     c.tx32 = first.data[3] & 0x20 != 0;
+    let mut skipped = Vec::new();
     let mut remaining = paths
         .iter()
         .filter_map(|p| fs::metadata(p).ok())
         .map(|m| m.len())
         .sum::<u64>();
-    for (i, path) in paths.iter().enumerate() {
+    'files: for (i, path) in paths.iter().enumerate() {
         let m = fs::metadata(path).map_err(|e| e.to_string())?;
         let size = m.len();
         if size > u32::MAX as u64 {
@@ -582,6 +587,7 @@ pub fn send(
             )
             .bytes(),
         );
+        payload.push(0);
         let mut accepted = None;
         for _ in 0..4 {
             c.bin(4, [0, 0, 0, 1])?;
@@ -592,8 +598,13 @@ pub fn send(
                     accepted = Some(h.offset() as u64);
                     break;
                 }
+                5 => {
+                    skipped.push(name);
+                    remaining = remaining.saturating_sub(size);
+                    continue 'files;
+                }
                 6 => {}
-                _ => return Err("远端拒绝文件或提前结束传输".into()),
+                _ => return Err(format!("远端在接收「{name}」前结束了传输")),
             }
         }
         stream(
@@ -623,11 +634,9 @@ pub fn send(
         remaining = remaining.saturating_sub(size);
     }
     c.hex(8, [0; 4])?;
-    let h = c.wait(&[8], 20)?;
-    if h.frame == 8 {
-        c.link.write(b"OO".to_vec())?;
-    }
-    Ok(())
+    c.wait(&[8], 20)?;
+    c.link.write(b"OO".to_vec())?;
+    Ok(skipped)
 }
 /// Find handshake in a streaming buffer; caller retains the last 3 bytes.
 pub fn detect(b: &[u8]) -> Option<usize> {
@@ -678,12 +687,65 @@ mod tests {
             if !width {
                 init.data[3] &= !0x20;
             }
-            send(&mut sender, init, &[source.clone(), empty.clone()], |_| {}).unwrap();
+            assert!(
+                send(&mut sender, init, &[source.clone(), empty.clone()], |_| {})
+                    .unwrap()
+                    .is_empty()
+            );
             receiver.join().unwrap().unwrap();
             assert_eq!(fs::read(target.join("all-bytes.bin")).unwrap(), data);
             assert_eq!(fs::read(target.join("empty.txt")).unwrap(), b"");
         } // Leave test artifacts in the OS temporary directory for failure diagnosis.
     }
+    #[test]
+    fn skipping_an_offer_still_finishes_the_batch() {
+        let source = std::env::current_exe().unwrap();
+        let name = source.file_name().unwrap().to_string_lossy().into_owned();
+        let size = source.metadata().unwrap().len() as u32;
+        let (writes, wire) = std::sync::mpsc::channel();
+        let sender_link = Link::new(move |bytes| writes.send(bytes).map_err(|e| e.to_string()));
+        let peer_link = Link::new({
+            let sender_link = sender_link.clone();
+            move |bytes| {
+                sender_link.feed(&bytes);
+                Ok(())
+            }
+        });
+        let task = std::thread::spawn(move || {
+            let first = Header {
+                frame: 1,
+                data: [0, 0, 0, 0x60],
+            };
+            send(&mut Codec::new(sender_link), first, &[source.clone(), source], |_| {})
+        });
+        let mut peer = Codec::new(peer_link.clone());
+        let read = || wire.recv_timeout(Duration::from_secs(3)).unwrap();
+        for response in [5, 9] {
+            peer_link.feed(&read());
+            assert_eq!(peer.header(1).unwrap().frame, 4);
+            peer_link.feed(&read());
+            let (offer, end) = peer.subpacket().unwrap();
+            assert_eq!(end, ZCRCW);
+            assert!(offer.starts_with(format!("{name}\0").as_bytes()));
+            assert_eq!(offer.last(), Some(&0));
+            let offset = if response == 9 { size.to_le_bytes() } else { [0; 4] };
+            peer.hex(response, offset).unwrap();
+        }
+        peer_link.feed(&read());
+        let data = peer.header(1).unwrap();
+        assert_eq!((data.frame, data.offset()), (10, size));
+        peer_link.feed(&read());
+        assert_eq!(peer.subpacket().unwrap(), (vec![], ZCRCE));
+        peer_link.feed(&read());
+        assert_eq!(peer.header(1).unwrap().frame, 11);
+        peer.hex(1, [0; 4]).unwrap();
+        peer_link.feed(&read());
+        assert_eq!(peer.header(1).unwrap().frame, 8);
+        peer.hex(8, [0; 4]).unwrap();
+        assert_eq!(read(), b"OO");
+        assert_eq!(task.join().unwrap().unwrap(), [name]);
+    }
+
     #[test]
     fn corrupt_packet_and_cancel() {
         let bytes = Arc::new(Mutex::new(Vec::new()));

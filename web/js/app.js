@@ -77,7 +77,7 @@
       agentApproval: 'confirm',
       systemPrompt: '',
       commandTimeout: 90,
-      maxAgentSteps: 8,
+      maxAgentSteps: 30,
       copyOnSelect: false,
       terminalHighlight: true,
       terminalHighlightRules: { error: true, warning: true, success: true, address: true },
@@ -109,6 +109,7 @@
     pollBusy: false,
     app: {},
     chatTabs: new Map(),
+    lastChatBySession: new Map(),
     chat: {
       sessionId: null,
       busy: false,
@@ -693,11 +694,11 @@
         if (!event.repeat && !session.reconnecting) reconnectSession(session);
         return false;
       }
-      if (event.ctrlKey && event.shiftKey && event.code === 'KeyC') {
+      if (event.ctrlKey && event.code === 'KeyC' && (event.shiftKey || visibleSelectionText(term))) {
         copySelection(session);
         return false;
       }
-      if (event.ctrlKey && event.shiftKey && event.code === 'KeyV') {
+      if (event.ctrlKey && event.code === 'KeyV') {
         // Returning false only skips xterm's key handling. Cancel Chromium's
         // native paste too, otherwise it pastes again alongside pasteInto().
         event.preventDefault();
@@ -932,6 +933,7 @@
     try { session.term.dispose(); } catch (_) { /* ignore */ }
     session.el.remove();
     state.sessions.delete(sid);
+    state.lastChatBySession.delete(sid);
     state.chatTabs.forEach((tab, id) => {
       if (tab.sshSessionId !== sid) return;
       if (tab.renderTimer) clearTimeout(tab.renderTimer);
@@ -974,6 +976,50 @@
   }
 
   let fitTimer = null;
+  function captureTerminalScroll() {
+    state.sessions.forEach((session) => {
+      if (!session.term || session.pendingScroll) return;
+      try {
+        const buffer = session.term.buffer.active;
+        session.pendingScroll = {
+          atBottom: buffer.viewportY >= buffer.baseY,
+          viewportY: buffer.viewportY,
+        };
+      } catch (_) { /* ignore */ }
+    });
+  }
+
+  function applyTerminalScroll(session) {
+    const saved = session.pendingScroll;
+    if (!saved || !session.term) return;
+    try {
+      const buffer = session.term.buffer.active;
+      if (saved.atBottom) {
+        session.term.scrollToBottom();
+      } else {
+        const line = Math.min(saved.viewportY, buffer.baseY);
+        const delta = line - buffer.viewportY;
+        if (delta) session.term.scrollLines(delta);
+      }
+      session.highlighter?.refresh();
+    } catch (_) { /* ignore */ }
+  }
+
+  function restoreTerminalScroll(clear = false) {
+    if (document.visibilityState === 'hidden') return;
+    state.sessions.forEach((session) => {
+      if (!session.pendingScroll) return;
+      applyTerminalScroll(session);
+      if (clear) session.pendingScroll = null;
+    });
+  }
+
+  function scheduleScrollRestore() {
+    if (!state.sessions.size) return;
+    requestAnimationFrame(() => restoreTerminalScroll(false));
+    fitActive();
+  }
+
   function fitActive() {
     clearTimeout(fitTimer);
     fitTimer = setTimeout(() => {
@@ -993,11 +1039,22 @@
           session.highlighter?.refresh();
         } catch (_) { /* ignore */ }
       });
+      restoreTerminalScroll(true);
       updateStatusbar();
     }, 45);
   }
 
   /* ---------------------------------------------------------- clipboard */
+  function visibleSelectionText(term) {
+    if (!term.hasSelection()) return '';
+    const position = term.getSelectionPosition();
+    if (!position) return '';
+    const top = term.buffer.active.viewportY;
+    const bottom = top + term.rows - 1;
+    if (position.end.y < top || position.start.y > bottom) return '';
+    return term.getSelection();
+  }
+
   async function copySelection(session) {
     if (!session || !session.term) return;
     const text = session.term.getSelection();
@@ -2337,9 +2394,12 @@
       if (tab.viewing || tab.sshSessionId) {
         const close = el('button', 'ai-chat-tab-close', '×');
         close.type = 'button';
-        close.title = tab.viewing ? '关闭历史预览' : '关闭对话及对应终端';
-        close.setAttribute('aria-label', close.title);
-        close.addEventListener('click', () => closeChatTab(tab));
+        close.title = '关闭标签页';
+        close.setAttribute('aria-label', `关闭 ${tab.title || '新对话'}`);
+        close.addEventListener('click', (event) => {
+          event.stopPropagation();
+          closeChatTab(tab);
+        });
         item.appendChild(close);
       }
       bar.appendChild(item);
@@ -2347,25 +2407,49 @@
   }
 
   async function closeChatTab(tab) {
-    if (tab.closing || state.chatTabs.get(tab.sessionId) !== tab) return;
-    if (!tab.viewing) {
-      tab.closing = true;
-      try {
-        const ok = await confirmDialog('关闭 AI 对话', '关闭此对话也会关闭对应的终端并停止任务，已保存的历史记录不会删除。', '关闭对话及终端');
-        if (ok) await closeSession(tab.sshSessionId, true);
-      } finally {
-        tab.closing = false;
+    if (tab.closing || !state.chatTabs.has(tab.sessionId)) return;
+    tab.closing = true;
+    try {
+      const running = !tab.viewing && (tab.busy || tab.commandRunning ||
+        [...tab.toolCards.values()].some((view) => view.status === 'pending' || view.status === 'running'));
+      if (running) {
+        const confirmed = await confirmDialog('关闭会话', '此会话仍有任务运行或等待确认。关闭将停止该会话任务，已保存的历史记录不会删除。', '停止并关闭');
+        if (!confirmed) return;
+        const res = await call('agent_cancel', tab.sessionId);
+        if (!res.ok) {
+          toast(res.error || '停止会话失败', 'error');
+          return;
+        }
       }
-      return;
+      const tabs = [...state.chatTabs.values()].filter((item) => item.sshSessionId === state.activeId && !item.viewing);
+      const index = tabs.indexOf(tab);
+      if (state.chat === tab) {
+        const next = tabs[index + 1] || tabs[index - 1];
+        if (next) activateChatTab(next);
+        else {
+          const session = activeSession();
+          if (session && session.status === 'connected') {
+            if (!await createChatTab(session)) return;
+          } else makeChatTab(null, null);
+        }
+      }
+      if (tab.renderTimer) clearTimeout(tab.renderTimer);
+      tab.loadToken += 1;
+      if (state.chatTabs.get(tab.sessionId) === tab) state.chatTabs.delete(tab.sessionId);
+      if (state.lastChatBySession.get(tab.sshSessionId) === tab.sessionId) {
+        state.lastChatBySession.delete(tab.sshSessionId);
+      }
+      tab.node.remove();
+      renderChatTabs();
+      updateComposerState();
+    } finally {
+      tab.closing = false;
     }
-    if (state.chat === tab) setChatSession(state.activeId);
-    state.chatTabs.delete(tab.sessionId);
-    tab.node.remove();
-    renderChatTabs();
   }
 
   function activateChatTab(tab) {
     if (tab.sshSessionId && tab.sshSessionId !== state.activeId && !tab.viewing) return;
+    if (tab.sshSessionId && !tab.viewing) state.lastChatBySession.set(tab.sshSessionId, tab.sessionId);
     if (state.chat === tab) {
       renderChatTabs();
       return;
@@ -2375,6 +2459,7 @@
     const oldNode = $('#chat');
     state.chat = tab;
     oldNode.replaceWith(tab.node);
+    scrollChat(true);
     $('#ai-input').value = tab.draft || '';
     autoGrowInput();
     hideChatBanner();
@@ -2405,12 +2490,24 @@
       updateComposerState();
       return;
     }
-    const existing = state.chatTabs.get(sid);
+    const remembered = state.chatTabs.get(state.lastChatBySession.get(sid));
+    const existing = remembered && remembered.sshSessionId === sid && !remembered.viewing
+      ? remembered : [...state.chatTabs.values()].find((tab) => tab.sshSessionId === sid && !tab.viewing);
     if (existing) activateChatTab(existing);
     else {
       const tab = makeChatTab(sid, sid);
       if (sid) loadChatHistory(sid, tab.loadToken);
     }
+  }
+
+  async function createChatTab(session, title) {
+    const res = await call('agent_create', session.id);
+    if (!res.ok) {
+      toast(res.error || '创建会话失败', 'error');
+      return null;
+    }
+    if (!state.sessions.has(session.id)) return null;
+    return makeChatTab(res.chatId, session.id, title);
   }
 
   async function loadChatHistory(sid, token) {
@@ -2490,7 +2587,7 @@
     updateComposerState();
     if (!busy) {
       finalizeStreaming();
-      const typing = $('#chat .typing-indicator');
+      const typing = chatContainer().querySelector('.typing-indicator');
       if (typing) typing.remove();
       scrollChat(true);
     } else if (!state.chat.streamEl) {
@@ -2500,7 +2597,7 @@
   }
 
   function ensureTypingIndicator() {
-    if ($('#chat .typing-indicator')) return;
+    if (chatContainer().querySelector('.typing-indicator')) return;
     const chat = chatContainer();
     const wrapper = el('div', 'msg msg-assistant typing-indicator');
     const avatar = el('div', 'assistant-avatar', '✦');
@@ -2512,7 +2609,7 @@
   }
 
   function removeTypingIndicator() {
-    const node = $('#chat .typing-indicator');
+    const node = chatContainer().querySelector('.typing-indicator');
     if (node) node.remove();
   }
 
@@ -2750,6 +2847,7 @@
     done: '完成',
     error: '失败',
     timeout: '超时',
+    cancelled: '已停止',
     skipped: '已跳过',
   };
 
@@ -3107,13 +3205,17 @@
         : clearing ? '正在清空当前会话…' : '正在载入历史对话…';
       return;
     }
-    $('#btn-ai-send').classList.toggle('hidden', busy);
+    const send = $('#btn-ai-send');
+    send.classList.remove('hidden');
+    send.disabled = !connected || Boolean(state.chat.sending);
+    send.title = busy ? '发送并打断当前回复' : '发送';
     $('#btn-ai-stop').classList.toggle('hidden', !busy);
     $('#ai-input').disabled = !connected;
     if (!connected) {
       $('#composer-hint').textContent = session ? '会话已断开，无法执行命令' : '未连接会话';
     } else {
       updateCompositeHint();
+      if (busy) $('#composer-hint').textContent = 'AI 回复中 · 直接发送可打断并插话';
     }
   }
 
@@ -3142,19 +3244,24 @@
       toast('还没有可用模型：请在「设置 → AI 模型」获取并勾选模型', 'error', 6000);
       return;
     }
-    if (state.chat.loading || state.chat.clearing) return;
-    if (state.chat.busy) {
-      toast('AI 正在回复中，请稍候或点击停止');
-      return;
+    const tab = state.chat;
+    if (tab.loading || tab.clearing || tab.sending) return;
+    const replacing = tab.busy;
+    if (replacing) {
+      finalizeStreaming();
+      removeTypingIndicator();
     }
+    tab.sending = true;
     const bubble = appendUserMessage(text);
     input.value = '';
     autoGrowInput();
-    setChatBusy(true);
-    const tab = state.chat;
+    if (!replacing) setChatBusy(true);
+    updateComposerState();
     if (tab.title === '新对话') tab.title = text.split('\n')[0].slice(0, 28);
     renderChatTabs();
     const res = await call('agent_send', tab.sessionId, text);
+    tab.sending = false;
+    updateComposerState();
     if (!res.ok) {
       withChat(tab, () => {
         setChatBusy(false);
@@ -3185,7 +3292,7 @@
     const button = $('#btn-ai-clear');
     button.disabled = true;
     try {
-      await duplicateSession(session.id);
+      await createChatTab(session);
     } finally {
       button.disabled = false;
     }
@@ -3413,16 +3520,14 @@
       return;
     }
     closeModal('history-modal');
-    const target = await duplicateSession(session.id);
-    if (!target) return;
-    const tab = state.chatTabs.get(target.id);
-    tab.loadToken += 1;
+    const tab = await createChatTab(session, record.title || '历史对话');
+    if (!tab) return;
     tab.loading = true;
     updateComposerState();
     const res = await call('agent_load', tab.sessionId, record.id);
     tab.loading = false;
     updateComposerState();
-    if (state.chatTabs.get(target.id) !== tab) return;
+    if (state.chatTabs.get(tab.sessionId) !== tab) return;
     if (!res.ok) {
       toast(res.error || '载入历史对话失败', 'error');
       return;
@@ -3981,7 +4086,7 @@
     $('#set-approval').value = settings.agentApproval || 'confirm';
     $('#set-system-prompt').value = settings.systemPrompt || '';
     $('#set-timeout').value = settings.commandTimeout || 90;
-    $('#set-steps').value = settings.maxAgentSteps || 8;
+    $('#set-steps').value = settings.maxAgentSteps || 30;
     $('#set-copyonselect').checked = Boolean(settings.copyOnSelect);
     $('#set-terminal-highlight').checked = settings.terminalHighlight !== false;
     $$('[data-highlight-rule]').forEach((input) => {
@@ -4012,8 +4117,8 @@
     const hint = $('#model-sync-hint');
     if (hint) {
       hint.textContent = hours > 0
-        ? '到期自动从上游刷新，无需手动获取'
-        : '已关闭自动同步；仍可在供应商里手动「获取模型」';
+        ? '到期自动刷新可选模型，不会改动已勾选的模型'
+        : '已关闭定时同步；仍可「立即同步」或在供应商里手动「获取模型」';
     }
   }
 
@@ -4069,7 +4174,7 @@
       agentApproval: $('#set-approval').value,
       systemPrompt: $('#set-system-prompt').value,
       commandTimeout: Number($('#set-timeout').value || 90),
-      maxAgentSteps: Number($('#set-steps').value || 8),
+      maxAgentSteps: Number($('#set-steps').value || 30),
       copyOnSelect: $('#set-copyonselect').checked,
       terminalHighlight: $('#set-terminal-highlight').checked,
       terminalHighlightRules: Object.fromEntries($$('[data-highlight-rule]').map((input) => [input.dataset.highlightRule, input.checked])),
@@ -4431,7 +4536,8 @@
     const fetched = res.models || [];
     picker.fetched = fetched;
     picker.endpoint = res.endpoint || '';
-    picker.models = uniqueModels([...fetched, ...picker.selected]);
+    picker.models = uniqueModels(fetched);
+    picker.selected = new Set(picker.models.filter((id) => picker.selected.has(id)));
     picker.lastSync = Math.floor(Date.now() / 1000);
     $('#model-filter').classList.remove('hidden');
     $('#model-pick-hint').textContent = res.endpoint
@@ -4581,11 +4687,162 @@
     }, { passive: false });
   }
 
+  function bindTabDragReorder(container, threshold = 6) {
+    const reduceMotion = () => typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const tabNodes = () => Array.from(container.children).filter((node) => node.classList.contains('tab'));
+    const FLIP_EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
+    let drag = null;
+    let suppressClick = false;
+
+    const detach = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    const paintGhost = () => {
+      const { ghost, offsetX, offsetY } = drag;
+      if (!ghost) return;
+      ghost.style.transform = `translate3d(${offsetX}px, ${offsetY}px, 0) rotate(1.2deg) scale(1.03)`;
+    };
+    const flip = (before) => {
+      if (reduceMotion()) return;
+      before.forEach((rect, node) => {
+        const dx = rect.left - node.getBoundingClientRect().left;
+        if (Math.abs(dx) < 0.5 || typeof node.animate !== 'function') return;
+        node.animate(
+          [{ transform: `translateX(${dx}px)` }, { transform: 'none' }],
+          { duration: 190, easing: FLIP_EASE },
+        );
+      });
+    };
+    const place = (clientX) => {
+      const tabs = tabNodes();
+      const self = drag.tab;
+      let anchor = null;
+      for (const node of tabs) {
+        if (node === self) continue;
+        const rect = node.getBoundingClientRect();
+        if (clientX < rect.left + rect.width / 2) {
+          anchor = node;
+          break;
+        }
+      }
+      if (anchor === self.nextElementSibling) return;
+      if (!anchor && container.lastElementChild === self) return;
+      const before = new Map();
+      for (const node of tabs) {
+        if (node === self) continue;
+        before.set(node, node.getBoundingClientRect());
+        if (typeof node.getAnimations === 'function') {
+          node.getAnimations().forEach((animation) => animation.cancel());
+        }
+      }
+      if (anchor) container.insertBefore(self, anchor);
+      else container.appendChild(self);
+      flip(before);
+    };
+    const onMove = (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      if (!drag.active) {
+        if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < threshold) return;
+        const rect = drag.tab.getBoundingClientRect();
+        const ghost = drag.tab.cloneNode(true);
+        ghost.classList.add('tab-ghost');
+        ghost.removeAttribute('role');
+        ghost.removeAttribute('tabindex');
+        ghost.removeAttribute('aria-selected');
+        ghost.setAttribute('aria-hidden', 'true');
+        ghost.style.left = `${rect.left}px`;
+        ghost.style.top = `${rect.top}px`;
+        ghost.style.width = `${rect.width}px`;
+        ghost.style.height = `${rect.height}px`;
+        document.body.appendChild(ghost);
+        drag.active = true;
+        drag.ghost = ghost;
+        drag.rect = rect;
+        drag.offsetX = 0;
+        drag.offsetY = 0;
+        drag.tab.classList.add('tab-placeholder');
+        container.classList.add('tabs-dragging');
+      }
+      event.preventDefault();
+      drag.offsetX = event.clientX - drag.startX;
+      drag.offsetY = (event.clientY - drag.startY) * 0.3;
+      paintGhost();
+      place(event.clientX);
+    };
+    const onUp = (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      detach();
+      const current = drag;
+      drag = null;
+      container.classList.remove('tabs-dragging');
+      if (!current.active) return;
+      suppressClick = true;
+      const finish = () => {
+        current.tab.classList.remove('tab-placeholder');
+        current.ghost.remove();
+      };
+      if (reduceMotion() || typeof current.ghost.animate !== 'function') {
+        finish();
+        return;
+      }
+      const target = current.tab.getBoundingClientRect();
+      const tx = target.left - current.rect.left;
+      const ty = target.top - current.rect.top;
+      const animation = current.ghost.animate(
+        [
+          { transform: current.ghost.style.transform },
+          { transform: `translate3d(${tx}px, ${ty}px, 0) rotate(0deg) scale(1)` },
+        ],
+        { duration: 170, easing: FLIP_EASE, fill: 'forwards' },
+      );
+      let done = false;
+      const complete = () => {
+        if (done) return;
+        done = true;
+        finish();
+      };
+      animation.addEventListener('finish', complete);
+      animation.addEventListener('cancel', complete);
+      setTimeout(complete, 280);
+    };
+    container.addEventListener('pointerdown', (event) => {
+      suppressClick = false;
+      if (event.button !== 0) return;
+      if (event.target.closest('.tab-close')) return;
+      const tab = event.target.closest('.tab');
+      if (!tab || tab.parentElement !== container) return;
+      drag = {
+        tab,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        active: false,
+        ghost: null,
+        rect: null,
+        offsetX: 0,
+        offsetY: 0,
+      };
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    container.addEventListener('click', (event) => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
+  }
+
   /* ------------------------------------------------------------- bindings */
   function bindUI() {
     bindWindowChrome();
     bindAiDivider();
     bindTabWheelScroll($('#tabbar'), $('#tabs'));
+    bindTabDragReorder($('#tabs'));
     bindTabWheelScroll($('#ai-chat-tabs'));
     bindTabWheelScroll($('#quick-items'));
     $('#btn-new-host').addEventListener('click', () => openHostModal(null));
@@ -5008,6 +5265,15 @@
     fitActive();
     scheduleWindowState();
   });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') captureTerminalScroll();
+    else scheduleScrollRestore();
+  });
+  window.addEventListener('blur', () => {
+    if (document.visibilityState === 'visible') captureTerminalScroll();
+  });
+  window.addEventListener('focus', scheduleScrollRestore);
 
   window.addEventListener('error', (event) => {
     if (event && event.message) console.error(event.message);

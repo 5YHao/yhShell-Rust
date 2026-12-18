@@ -13,6 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
@@ -308,11 +309,7 @@ impl SessionManager {
                 }
                 "duplicate_session" => {
                     let t = self.get(&id)?;
-                    if matches!(text(&t.profile, "auth"), "password_mfa" | "key_mfa") {
-                        self.duplicate(&t, cols, rows)
-                    } else {
-                        self.start(t.profile.clone(), None, cols, rows)
-                    }
+                    self.duplicate(&t, cols, rows)
                 }
                 "shutdown_sessions" => {
                     let sessions = std::mem::take(&mut *self.inner.sessions.lock().unwrap());
@@ -422,25 +419,46 @@ impl SessionManager {
             }
         })())
     }
-    /// Interrupt only an in-flight Agent execution; never interrupt an idle/user-owned terminal.
-    pub fn interrupt(&self, id: &str) -> Result<()> {
-        let t = self.get(id)?;
-        if t.execution.try_lock().is_ok() {
-            return Ok(());
-        }
-        t.tx.send(Command::Write(vec![3]))
-            .map_err(|_| "SSH 连接已断开".to_owned())
+    pub fn execute(&self, id: &str, command: &str, timeout: f64, cancel: &AtomicBool) -> Result<Value> {
+        self.execute_with_wait_hook(id, command, timeout, cancel, || {})
     }
-    pub fn execute(&self, id: &str, command: &str, timeout: f64) -> Result<Value> {
+    fn execute_with_wait_hook(
+        &self,
+        id: &str,
+        command: &str,
+        timeout: f64,
+        cancel: &AtomicBool,
+        mut on_execution_busy: impl FnMut(),
+    ) -> Result<Value> {
+        let cancelled = || cancel.load(Ordering::SeqCst);
+        let skipped = || json!({"output":"命令已取消，未执行。","exitCode":null,"cancelled":true,"started":false});
+        if cancelled() {
+            return Ok(skipped());
+        }
         validate_command(command)?;
         let t = self.get(id)?;
-        let _serial = t
-            .execution
-            .try_lock()
-            .map_err(|_| "此终端已有 Agent 命令在执行")?;
         let deadline = Instant::now() + Duration::from_secs(12);
+        let _serial = loop {
+            if cancelled() {
+                return Ok(skipped());
+            }
+            match t.execution.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err("终端执行锁不可用".into()),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                    return Err("此终端已有 Agent 命令在执行".into());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    on_execution_busy();
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+        };
         let mut s = t.state.lock().unwrap();
         loop {
+            if cancelled() {
+                return Ok(skipped());
+            }
             let reason = blocked(&s);
             if reason.is_empty() {
                 break;
@@ -462,15 +480,19 @@ impl SessionManager {
         // the end marker or strand the interactive shell in a continuation prompt.
         let eval = format!("eval {}", shell_quote(command));
         let end_line = format!("printf '\\n%s%s %d\\n' __YH S_{token}_END__ \"$?\"");
+        let script = format!("{start_line}\n{eval}\n{end_line}\n");
+        if cancelled() {
+            return Ok(skipped());
+        }
+        t.tx.try_send(Command::Write(script.into_bytes())).map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => "终端输入队列已满",
+            mpsc::TrySendError::Disconnected(_) => "SSH 连接已断开",
+        })?;
         s.agent.clear();
-        s.noise = vec![start_line.clone(), eval.clone(), end_line.clone()];
+        s.noise = vec![start_line, eval, end_line];
         s.output.push_str(command);
         s.output.push_str("\r\n");
         drop(s);
-        let script = format!("{start_line}\n{eval}\n{end_line}\n");
-        if t.tx.send(Command::Write(script.into_bytes())).is_err() {
-            return Err("SSH 连接已断开".into());
-        }
         let limit = if timeout.is_finite() {
             timeout.clamp(1., 86400.)
         } else {
@@ -489,7 +511,7 @@ impl SessionManager {
                     }
                 }
             }
-            if s.status != "connected" || Instant::now() >= deadline {
+            if s.status != "connected" || cancelled() || Instant::now() >= deadline {
                 break;
             }
             s = t
@@ -523,12 +545,16 @@ impl SessionManager {
         if !connected {
             return Err("SSH 连接已断开".into());
         }
-        if rc.is_none() {
-            let _ = t.tx.send(Command::Write(vec![3]));
-        }
-        Ok(
-            json!({"output":if rc.is_none(){format!("{output}\n[命令超时，已在终端发送 Ctrl-C]")}else{output},"exitCode":rc.unwrap_or(-1),"timedOut":rc.is_none()}),
-        )
+        let stopped = rc.is_none() && cancelled();
+        let timed_out = rc.is_none() && !stopped;
+        let output = if rc.is_none() {
+            t.tx.try_send(Command::Write(vec![3])).map_err(|_| "无法向终端发送中断信号")?;
+            let reason = if stopped { "命令已取消" } else { "命令超时" };
+            format!("{output}\n[{reason}，已向终端排队发送 Ctrl-C]")
+        } else {
+            output
+        };
+        Ok(json!({"output":output,"exitCode":rc,"timedOut":timed_out,"cancelled":stopped,"started":true}))
     }
 }
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -1011,6 +1037,7 @@ impl TerminalIo {
                 break;
             };
             match cmd {
+                Command::Write(b) if b.is_empty() => {},
                 Command::Write(b) => pending.push_back(b),
                 Command::Resize(c, r) => {
                     let _ = retry_outbound(ssh, || channel.request_pty_size(c, r, None, None), would_block);
@@ -1097,9 +1124,8 @@ impl TerminalIo {
                         });
                         link.feed(&detection[i..]);
                         detection.clear();
-                        let config = manager.inner.settings.lock().unwrap().clone();
-                        let config = config.get("transfer").cloned().unwrap_or(config);
-                        let tr = ZmodemTransfer::start(link, config);
+                        let settings = manager.inner.settings.lock().unwrap().clone();
+                        let tr = ZmodemTransfer::start(link, settings);
                         t.state.lock().unwrap().transfer = Some(tr.clone());
                         *active = Some(tr);
                     } else {
@@ -1232,6 +1258,45 @@ fn check_host_record(known: &ssh2::KnownHosts, name: &str, port: u16, key: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_waiter_does_not_interrupt_shared_terminal_command() {
+        let manager = SessionManager::new(json!({}));
+        let (terminal, writes) = manager.terminal(Value::Null, None, Arc::new(Mutex::new(None)), String::new());
+        {
+            let mut state = terminal.state.lock().unwrap();
+            state.status = "connected".into();
+            state.agent = "$ ".into();
+            state.last = Instant::now() - Duration::from_secs(1);
+        }
+        let active_cancel = AtomicBool::new(false);
+        let waiting_cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let active = scope.spawn(|| manager.execute(&terminal.id, "echo active", 10., &active_cancel));
+            let Command::Write(script) = writes.recv_timeout(Duration::from_secs(3)).unwrap() else {
+                panic!("expected the active command to be queued");
+            };
+            let script = String::from_utf8(script).unwrap();
+            assert!(script.contains("eval 'echo active'"));
+            let token = script.lines().last().unwrap()
+                .strip_prefix("printf '\\n%s%s %d\\n' __YH S_").unwrap()
+                .strip_suffix("_END__ \"$?\"").unwrap();
+
+            let waiting = manager.execute_with_wait_hook(&terminal.id, "echo waiting", 10., &waiting_cancel, || {
+                waiting_cancel.store(true, Ordering::SeqCst);
+            }).unwrap();
+            assert!(waiting_cancel.load(Ordering::SeqCst), "the waiter never hit the held lock");
+            assert_eq!(waiting["cancelled"], true);
+            assert_eq!(waiting["started"], false);
+            assert!(!active.is_finished());
+            assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+            terminal.append(format!("__YHS_{token}_START__\nactive\n__YHS_{token}_END__ 0\n").as_bytes());
+            let result = active.join().unwrap().unwrap();
+            assert_eq!(result, json!({"output":"active","exitCode":0,"timedOut":false,"cancelled":false,"started":true}));
+            assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        });
+    }
 
     #[test]
     fn known_hosts_records_isolate_custom_ports() {

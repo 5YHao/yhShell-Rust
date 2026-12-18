@@ -268,12 +268,17 @@ class LocalServices:
         threading.Thread(target=accept, daemon=True).start()
         llm = load_fixture("fake_llm")
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), llm.Handler)
+        self.http.blocked_model_requests = queue.Queue()
+        self.http.release_blocked_model = threading.Event()
+        self.http.review_requests = queue.Queue()
+        self.http.review_responses = queue.Queue()
         self.llm_port = self.http.server_address[1]
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         return self
 
     def __exit__(self, *exc):
         self.stop.set()
+        self.http.release_blocked_model.set()
         self.socket.close()
         for transport in self.transports:
             transport.close()
@@ -297,7 +302,32 @@ def wait_for(b, predicate, description, timeout=30):
     raise AssertionError(f"timeout waiting for {description}; last poll={last!r}")
 
 
+def model_catalogue_tests(b, services):
+    b.call("save_settings", {"modelSyncHours": 0})
+    saved = b.call("save_provider", {"name": "empty local provider", "baseUrl": f"http://127.0.0.1:{services.llm_port}/v1"})
+    provider_id = saved["providerId"]
+    def lookup(state):
+        return next(x for x in state["providers"] if x["id"] == provider_id)
+    check(not lookup(saved)["models"], "saving an empty provider enabled models")
+    wait_for(b, lambda p: any(e["type"] == "models_changed" for e in p["events"]),
+        "background catalogue fetch after saving with scheduled sync disabled", timeout=10)
+    state = b.call("bootstrap")
+    check(lookup(state)["modelOptions"] == ["mock-agent", "mock-extra"], "background fetch did not populate candidates")
+    check(not lookup(state)["models"] and not state["activeModelId"], "background fetch enabled a candidate")
+    check(lookup(state)["lastSync"] > 0, "background fetch did not record its sync time")
+
+    state = b.call("set_provider_models", provider_id, ["local-manual"], ["stale-option"])
+    check(state["activeModelId"] == f"{provider_id}::local-manual", "manual selection was not applied")
+    refreshed = b.call("sync_all_models")
+    check(lookup(refreshed)["modelOptions"] == ["mock-agent", "mock-extra", "local-manual"], "forced sync did not refresh candidates")
+    check(lookup(refreshed)["models"] == ["local-manual"], "forced sync changed enabled models")
+    check(refreshed["activeModelId"] == state["activeModelId"], "forced sync changed the active model")
+    b.call("delete_provider", provider_id)
+    print("PASS background provider catalogue fetch and forced sync preserve manual model selection")
+
+
 def ssh_ai_tests(b, services):
+    model_catalogue_tests(b, services)
     provider = b.call("save_provider", {"name": "local streaming fixture", "baseUrl": f"http://127.0.0.1:{services.llm_port}/v1",
         "apiKey": "local-only-secret", "models": ["mock-agent"]})
     model_id = f"{provider['providerId']}::mock-agent"
@@ -316,18 +346,20 @@ def ssh_ai_tests(b, services):
     wait_for(b, connected, "SSH password authentication")
     check((b.home / ".ssh" / "known_hosts").exists(), "isolated host trust file not created")
     b.call("ssh_resize", sid, 120, 36)
+    b.call("ssh_write", sid, "")
     b.call("ssh_write", sid, "printf 'INTEGRATION_%s\\n' 'TERMINAL_OK'\r")
     output = []
     def terminal(p):
         output.append(p.get("output", {}).get(sid, ""))
         return "INTEGRATION_TERMINAL_OK" in "".join(output)
     wait_for(b, terminal, "real terminal execution")
-    # Each terminal has exactly one chat; duplicating it creates an independent pair.
+    # One terminal can host several parallel chats; duplicating it creates another terminal.
     chat = b.call("agent_create", sid)["chatId"]
-    check(chat == sid == b.call("agent_create", sid)["chatId"], "duplicate agent binding for one terminal")
+    second = b.call("agent_create", sid)["chatId"]
+    check(chat != second, "agent_create reused the same chat for one terminal")
     other_sid = b.call("duplicate_session", sid)["session"]["id"]
     other = b.call("agent_create", other_sid)["chatId"]
-    check(other == other_sid and other != chat, "duplicated terminal did not get an independent chat")
+    check(other != chat and other != second, "duplicated terminal did not get an independent chat")
     wait_for(b, lambda p: any(x["id"] == other_sid and x["status"] == "connected" for x in p["sessions"]), "duplicated SSH session")
     b.call("agent_send", chat, "请检查磁盘与内存")
     events = []
@@ -342,7 +374,9 @@ def ssh_ai_tests(b, services):
     call = wait_for(b, pending, "streamed tool approval", timeout=45)
     check(call["command"] == "df -h && free -m", "streamed tool arguments wrong")
     check(b.call("agent_history", other)["messages"] == [], "chat isolation failed")
+    check(b.call("agent_history", second)["messages"] == [], "parallel chat on the same terminal leaked messages")
     b.call("agent_resolve", other, call["callId"], "run", "", ok=False)
+    b.call("agent_resolve", second, call["callId"], "run", "", ok=False)
     b.call("agent_resolve", chat, call["callId"], "run", "")
     def finished(p):
         events.extend(p["events"])
@@ -368,6 +402,7 @@ def ssh_ai_tests(b, services):
     export = Path(b.call("conversation_export", record["id"])["path"])
     check("df -h && free -m" in export.read_text(encoding="utf-8"), "live markdown export missing command")
     b.call("conversation_delete", record["id"])
+    agent_interruption_tests(b, services, sid)
     b.call("close_session", sid)
     check(not any(s["id"] == sid for s in b.call("poll")["sessions"]), "closed session retained")
     b.call("agent_create", sid, ok=False)
@@ -377,6 +412,50 @@ def ssh_ai_tests(b, services):
     b.call("close_session", other_sid)
     assert_public(b.call("bootstrap"), "local-only-secret")
     print("PASS localhost SSH terminal, HTTP models/ping, SSE approval/tool roundtrip, isolated chats, archive/resume")
+
+
+def agent_interruption_tests(b, services, sid):
+    http = services.http
+    chat = b.call("agent_create", sid)["chatId"]
+    def history():
+        return b.call("agent_history", chat)
+    def pending_tool(_poll):
+        state = history()
+        return not state["busy"] and next((entry for entry in state["messages"]
+            if entry["role"] == "tool" and entry["status"] == "pending"), None)
+    for explicit_stop in (True, False):
+        b.call("agent_send", chat, "integration:blocked")
+        http.blocked_model_requests.get(timeout=10)
+        if explicit_stop:
+            b.call("agent_cancel", chat)
+            check(not history()["busy"], "stopping did not settle the blocked turn")
+        b.call("agent_send", chat, "integration:replacement")
+        wait_for(b, pending_tool, "new reply while the old request is still blocked", timeout=8)
+        b.call("agent_cancel", chat)
+        check(any(e.get("status") == "skipped" for e in history()["messages"]), "pending command was not settled")
+        b.call("agent_clear", chat)
+    http.release_blocked_model.set()
+
+    b.call("save_settings", {"agentApproval": "safe"})
+    for response, expected in (
+        ("not safe", "pending"),
+        ('{"safe":"true"}', "pending"),
+        ('{"safe":false,"reason":"需人工确认"}', "pending"),
+        ('{"safe":true,"reason":"只读"}', "done"),
+    ):
+        http.review_responses.put(response)
+        b.call("agent_send", chat, "integration:review")
+        review = http.review_requests.get(timeout=10)
+        check(not review.get("stream") and "tools" not in review and len(review["messages"]) == 2,
+            "safety review included chat context or tools")
+        check(json.loads(review["messages"][1]["content"]) == {"command": "df -h && free -m"},
+            "safety review did not receive only the exact command")
+        def reviewed(_poll):
+            state = history()
+            return not state["busy"] and any(e["role"] == "tool" and e["status"] == expected for e in state["messages"])
+        wait_for(b, reviewed, f"safety review result {expected}", timeout=10)
+        b.call("agent_clear", chat)
+    print("PASS stopping and replacing blocked replies, settling pending commands, independent safety review")
 
 
 def main():

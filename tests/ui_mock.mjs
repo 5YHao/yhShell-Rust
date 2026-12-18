@@ -608,9 +608,9 @@ async function main() {
   await page.waitForFunction((id) => window.__yhState.chat.sessionId !== id, {}, firstChatId);
   const secondChatId = await page.evaluate((first) => {
     const { activeId, chat, sessions } = window.__yhState;
-    if (!sessions.has(first) || !sessions.has(activeId) || chat.sessionId !== activeId ||
-        chat.sshSessionId !== activeId || document.querySelector('#ai-input').value ||
-        document.querySelector('#chat .tool-card')) throw new Error('New chat did not open a fresh terminal/chat pair');
+    if (chat.sessionId === first || chat.sshSessionId !== activeId || !sessions.has(activeId) ||
+        document.querySelector('#ai-input').value ||
+        document.querySelector('#chat .tool-card')) throw new Error('New chat did not open a separate conversation for the same terminal');
     return chat.sessionId;
   }, firstChatId);
   await page.evaluate((a, b) => {
@@ -629,7 +629,8 @@ async function main() {
   ]), firstChatId);
   await sleep(250);
   await page.evaluate((a) => {
-    window.__yhState.sessions.get(a).tabEl.click();
+    const tabs = [...window.__yhState.chatTabs.values()];
+    document.querySelectorAll('#ai-chat-tabs .ai-chat-tab')[tabs.findIndex((tab) => tab.sessionId === a)].click();
   }, firstChatId);
   const isolation = await page.evaluate((b) => ({
     text: document.querySelector('#chat').innerText,
@@ -653,14 +654,17 @@ async function main() {
   if (!await page.evaluate((a, b) => {
     const { activeId, chat, chatTabs, sessions } = window.__yhState;
     const other = chatTabs.get(b);
-    return activeId === a && chat.sessionId === a && sessions.has(a) && chat.title === '新对话' &&
+    return chat.sessionId === a && chat.sshSessionId === activeId && sessions.has(activeId) && chat.title === '新对话' &&
       chat.toolCards.size === 0 && document.querySelector('#ai-input').value === '标签 A 草稿' &&
       !document.querySelector('#chat .msg, #chat .tool-card') &&
       other.busy && other.node.textContent.includes('前台 B 独立内容');
   }, firstChatId, secondChatId)) {
     throw new Error('Clearing chat must reset only the current conversation');
   }
-  await page.evaluate((b) => window.__yhState.sessions.get(b).tabEl.click(), secondChatId);
+  await page.evaluate((b) => {
+    const tabs = [...window.__yhState.chatTabs.values()];
+    document.querySelectorAll('#ai-chat-tabs .ai-chat-tab')[tabs.findIndex((tab) => tab.sessionId === b)].click();
+  }, secondChatId);
   if (!await page.$eval(clearChat, (button) => button.disabled)) {
     throw new Error('Clear must be disabled while the active chat is busy');
   }
@@ -668,16 +672,16 @@ async function main() {
   await page.click(closeChat);
   await page.waitForSelector('#confirm-modal:not(.hidden)');
   await page.click('#confirm-cancel');
-  if (!await page.evaluate((b) => window.__yhState.sessions.has(b) && window.__yhState.chatTabs.get(b).busy &&
+  if (!await page.evaluate((b) => window.__yhState.chatTabs.get(b).busy && window.__yhState.chatTabs.get(b).sshSessionId &&
       document.querySelector('#ai-input').value === '标签 B 草稿', secondChatId)) {
-    throw new Error('Cancelling close must preserve the running terminal/chat pair');
+    throw new Error('Cancelling close must preserve the running chat');
   }
   await page.click(closeChat);
   await page.click('#confirm-ok');
-  await page.waitForFunction((b) => !window.__yhState.chatTabs.has(b) && !window.__yhState.sessions.has(b), {}, secondChatId);
-  await page.evaluate((a) => window.__yhState.sessions.get(a).tabEl.click(), firstChatId);
-  if (!await page.evaluate((a) => window.__yhState.chat.sessionId === a && document.querySelector('#ai-input').value === '标签 A 草稿', firstChatId)) {
-    throw new Error('Closing the duplicate affected the original terminal/chat pair');
+  await page.waitForFunction((b) => !window.__yhState.chatTabs.has(b), {}, secondChatId);
+  if (!await page.evaluate((a) => window.__yhState.chat.sessionId === a && window.__yhState.sessions.has(window.__yhState.activeId) &&
+      document.querySelector('#ai-input').value === '标签 A 草稿', firstChatId)) {
+    throw new Error('Closing the active chat did not keep the terminal and select its neighbour');
   }
 
   await page.click('#btn-ai-history');
@@ -695,13 +699,15 @@ async function main() {
   await shot(page, '4d-history-continued.png');
   const continued = await page.evaluate((first) => {
     const { activeId, chat, sessions } = window.__yhState;
-    return activeId !== first && chat.sessionId === activeId && !chat.viewing && Boolean(chat.recordId) && sessions.has(first);
+    return chat.sessionId !== first && chat.sshSessionId === activeId && !chat.viewing &&
+      Boolean(chat.recordId) && sessions.has(activeId);
   }, firstChatId);
   const resumedChatId = await page.evaluate(() => window.__yhState.chat.sessionId);
   await page.click(closeChat);
-  await page.click('#confirm-ok');
-  await page.waitForFunction((id) => !window.__yhState.sessions.has(id), {}, resumedChatId);
-  await page.evaluate((a) => window.__yhState.sessions.get(a).tabEl.click(), firstChatId);
+  await page.waitForFunction((id) => !window.__yhState.chatTabs.has(id), {}, resumedChatId);
+  if (!await page.evaluate((a) => window.__yhState.chat.sessionId === a && window.__yhState.sessions.has(window.__yhState.activeId), firstChatId)) {
+    throw new Error('Closing the resumed chat did not keep the original terminal');
+  }
 
   // The composer model dropdown lists every configured provider and its models.
   const modelSelect = await page.evaluate(() => ({
@@ -741,10 +747,11 @@ async function main() {
   await page.waitForFunction("document.querySelectorAll('#model-picker .model-option').length > 0", { timeout: 10000 });
   await sleep(300);
   const pickerState = await page.evaluate(() => ({
-    options: document.querySelectorAll('#model-picker .model-option').length,
+    options: document.querySelectorAll('#model-picker .model-option:not(.model-option-head)').length,
     count: document.querySelector('#model-selected-count').textContent,
     hint: document.querySelector('#model-pick-hint').textContent,
   }));
+  await page.click('#model-picker .model-option-head input');
   await clearToasts(page);
   await shot(page, '8-provider-modal.png');
   await page.click('#model-form button[type="submit"]');
@@ -774,10 +781,18 @@ async function main() {
     filter.dispatchEvent(new Event('input'));
   });
   const manualAddCount = await page.evaluate(
-    () => document.querySelectorAll('#model-picker .model-option').length
+    () => document.querySelectorAll('#model-picker .model-option:not(.model-option-head)').length
   );
-  await page.click('#model-modal [data-close="model-modal"]');
+  await page.click('#model-picker .model-option:not(.model-option-head) input');
+  await page.click('#btn-fetch-models');
+  await page.waitForFunction("!document.querySelector('#btn-fetch-models').disabled && !document.querySelector('#model-error').textContent.includes('获取模型失败')", { timeout: 5000 });
+  await page.click('#model-form button[type="submit"]');
   await page.waitForFunction("document.querySelector('#model-modal').classList.contains('hidden')", { timeout: 5000 });
+  const refreshedProvider = await page.evaluate(() => window.__yhState.providers.at(-1));
+  if (refreshedProvider.models.join(',') !== 'deepseek-reasoner,deepseek-coder' ||
+      refreshedProvider.modelOptions.join(',') !== 'deepseek-chat,deepseek-reasoner,deepseek-coder') {
+    throw new Error(`manual fetch did not preserve exactly the available selected models: ${JSON.stringify(refreshedProvider)}`);
+  }
 
   await page.click('.settings-nav button[data-pane="general"]');
   await page.select('#set-theme', 'light');

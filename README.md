@@ -15,7 +15,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 # Release 构建
 .\build.ps1 -Release
-# 便携 EXE + ZIP + SHA256
+# 便携 ZIP + NSIS 安装包 + SHA256（需要 NSIS 3）
 .\build.ps1 -Package
 # 启动
 .\target\debug\yhshell-rust.exe
@@ -23,12 +23,16 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 
 图标、界面和前端依赖均嵌入 EXE，无需另带 web 目录。GNU 构建需同时保留打包脚本自动复制的 `WebView2Loader.dll`（微软官方加载器）。首次下载 Rust crates 和编译原生 SSH 库可能需要较长时间。
 
+安装包通过 UAC 请求管理员权限，默认安装到 `%ProgramFiles%\yhShell-Rust`。安装向导始终显示目录选择，并在重装或升级时预填上一次机器级安装的目录。旧版按用户安装不会自动迁移；如不再需要，可自行卸载。安装完成后请从开始菜单正常启动，便携版则可直接解压运行，无需管理员权限。
+
+打包时请先关闭暂存目录中的便携版（构建脚本会尝试关闭本次 `dist` 暂存目录内正在运行的 `yhShell-Rust.exe`，不会停止已安装的副本）。遇到短暂的文件占用时会有限重试；ZIP 和安装包先写临时文件，生成成功后再替换各自的旧文件。
+
 ## 功能范围
 
 - SSH PTY 交互终端：密码、私钥及口令、SSH Agent、keyboard-interactive/MFA，主机管理、重连、多标签与递归左右/上下分屏。
-- 共用交互式 SSH 终端的 AI Agent：OpenAI 兼容 SSE 流式输出、工具调用、多步执行、编辑/拒绝/取消、每会话独立上下文。
-- 三种执行策略：逐条确认、只读命令自动、全部自动；危险模式强制人工确认。只读策略逐段审查管道/命令链，限制可执行程序和写操作逃逸。
-- 多供应商和模型：获取上游模型、手动列表、模型选择、连接测试、定期同步。
+- 共用交互式 SSH 终端的 AI Agent：OpenAI 兼容 SSE 流式输出、工具调用、多步执行；可停止回复，也可直接发送新消息打断当前回复。同一终端的各个 AI 对话标签独立。
+- 三种执行策略：逐条确认、仅通过本地只读规则和 AI 复核后自动执行、全部自动。复核只发送待审命令，不带对话历史、用途说明或工具定义；危险命令、复核失败或结论不明确时需要人工确认。
+- 多供应商和模型：支持连接测试、手动添加和勾选模型。定期同步和「立即同步」只刷新候选，不改勾选；保存尚无任何候选的可同步供应商后会立即后台拉取候选。编辑窗口内「获取模型」只保留上游仍提供的勾选，保存后生效。
 - 对话本地存档、查看、删除、Markdown 导出、同主机继续。
 - ZMODEM rz/sz：CRC16/CRC32、多文件、二进制/中文文件名、下载目录、确认、自动改名、进度和取消。
 - 原版完整 128 条内置命令、分组/搜索/变量填写、自定义/编辑/隐藏/恢复。
@@ -89,7 +93,7 @@ node tests/zmodem_interop.mjs target/debug/zmodem-peer.exe
 
 ## 与原版的差异和限制
 
-- 分屏/复制连接建立独立 SSH transport，需要独立认证；MFA 可能再次提示，并非复用现有已认证 transport。
+- 复制会话/分屏复用原已认证的 SSH transport 并按引用计数管理连接生命周期；关闭源会话不会中断副本，原连接失效时需要重新连接并完成认证。
 - Rust 发行版本与原 Python 项目独立；现更新检查仍参考原官方仓库，仅提示版本，不代表对应 Rust 二进制已发布。
 - Agent 仍要求远端 POSIX shell 和常见提示符；交互式密码/fullscreen 程序不适合工具执行。
 - ZMODEM 不支持目录递归和断点续传。

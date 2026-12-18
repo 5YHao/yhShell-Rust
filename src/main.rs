@@ -13,6 +13,39 @@ use std::sync::Arc;
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_runtime::ResizeDirection;
 
+#[cfg(windows)]
+fn set_window_border_theme(window: &WebviewWindow, theme: &str) -> tauri::Result<bool> {
+    use std::ffi::c_void;
+
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    #[link(name = "dwmapi.dll", kind = "raw-dylib", modifiers = "+verbatim")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let hwnd = window.hwnd()?;
+    let color: u32 = if theme.trim().eq_ignore_ascii_case("dark") {
+        0x003A2A21
+    } else {
+        0x00E9DFD8
+    };
+    // DWM expects a COLORREF; the stack value stays valid for the synchronous call.
+    let status = unsafe {
+        DwmSetWindowAttribute(
+            hwnd.0,
+            DWMWA_BORDER_COLOR,
+            (&raw const color).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    Ok(status >= 0)
+}
+
 #[tauri::command]
 async fn backend_call(
     window: WebviewWindow,
@@ -60,7 +93,13 @@ async fn backend_call(
                     .map(|_| json!({"ok":true})),
             )
         }
-        "window_set_theme" => Some(Ok(json!({"ok":true}))),
+        #[cfg(windows)]
+        "window_set_theme" => {
+            let theme = args.first().and_then(Value::as_str).unwrap_or("");
+            Some(set_window_border_theme(&window, theme).map(|applied| json!({"ok":true,"applied":applied})))
+        }
+        #[cfg(not(windows))]
+        "window_set_theme" => Some(Ok(json!({"ok":true,"applied":false}))),
         "set_title" => Some(
             window
                 .set_title(

@@ -215,7 +215,7 @@
               <button class="icon-btn" id="btn-ai-history" title="历史对话">
                 <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 4.9V8l2.1 1.3" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
-              <button class="icon-btn" id="btn-ai-clear" title="新对话（复制终端会话）">
+              <button class="icon-btn" id="btn-ai-clear" title="新对话">
                 <svg viewBox="0 0 16 16"><path d="M3 3.8h10v6.4H7.2L4.6 12.4V10.2H3V3.8Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/><path d="M8 5.4v2.8M6.6 6.8h2.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
               </button>
               <button class="icon-btn" id="btn-ai-clear-current" title="清空当前会话" aria-label="清空当前会话" disabled>
@@ -233,7 +233,7 @@
             <span class="approval-label">执行策略</span>
             <select id="ai-approval-select">
               <option value="confirm">每条命令确认</option>
-              <option value="safe">仅安全命令自动执行</option>
+              <option value="safe">仅本地规则和 AI 复核通过后自动执行</option>
               <option value="auto">全部自动执行</option>
             </select>
           </div>
@@ -618,7 +618,7 @@
             <label for="set-approval">AI 命令执行策略</label>
             <select id="set-approval">
               <option value="confirm">每条命令都需要确认</option>
-              <option value="safe">仅安全命令自动执行，其余确认</option>
+              <option value="safe">仅本地规则和 AI 复核通过后自动执行，其余确认</option>
               <option value="auto">全部自动执行（危险）</option>
             </select>
             <p class="field-hint">无论哪种策略，危险命令（rm -rf /、mkfs、关机等）都会强制确认。</p>

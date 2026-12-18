@@ -4,6 +4,7 @@ use crate::{
     history::{self, ConversationArchive},
     ssh::SessionManager,
     store::Store,
+    transfer::default_download_dir,
     updater::Updater,
 };
 use serde_json::{Value, json};
@@ -53,13 +54,13 @@ impl Backend {
             sync_attempts: Mutex::new(std::collections::HashMap::new()),
         }))
     }
-    pub fn call(&self, method: &str, args: &[Value]) -> Value {
+    pub fn call(self: &Arc<Self>, method: &str, args: &[Value]) -> Value {
         match self.handle(method, args) {
             Ok(v) => v,
             Err(e) => json!({"ok":false,"error":e,"message":e}),
         }
     }
-    fn handle(&self, m: &str, a: &[Value]) -> Result<Value, String> {
+    fn handle(self: &Arc<Self>, m: &str, a: &[Value]) -> Result<Value, String> {
         {
             let mut auth = self.app_password.lock().unwrap();
             match m {
@@ -130,13 +131,10 @@ impl Backend {
             }
             "reconnect_session" => {
                 let id = s(a, 0);
-                let mut profile = self.sessions.session_profile(id).ok_or("会话不存在")?;
-                if let Some(host_id) = profile["id"].as_str().filter(|id| !id.is_empty()) {
-                    profile = self.store.lock().unwrap().host_profile(host_id)?;
-                }
                 let size = |i: usize, default| {
                     a.get(i).and_then(Value::as_u64).unwrap_or(default).clamp(1, 4096) as u32
                 };
+                let profile = self.sessions.session_profile(id).ok_or("会话不存在")?;
                 self.sessions.reconnect(id, size(1, 120), size(2, 32), profile)
             }
             "close_session" => {
@@ -154,6 +152,28 @@ impl Backend {
                 self.sessions
                     .update_settings(self.store.lock().unwrap().settings());
                 Ok(v)
+            }
+            "save_provider" => {
+                let result = self.store.lock().unwrap().dispatch(m, a).ok_or("供应商接口未注册")??;
+                if let Some(provider) = result["providers"].as_array().and_then(|providers| {
+                    providers.iter().find(|p| p["id"] == result["providerId"])
+                }) {
+                    if empty_model_catalogue(provider)
+                        && (provider["hasKey"] == true || provider["baseUrl"].as_str().is_some_and(|url| url.starts_with("http://")))
+                    {
+                        let weak = Arc::downgrade(self);
+                        let id = provider["id"].as_str().unwrap_or_default().to_owned();
+                        std::thread::spawn(move || {
+                            if let Some(backend) = weak.upgrade() {
+                                let _sync = backend.sync_lock.lock().unwrap();
+                                if backend.sync_provider_catalogue(&id, true) == Ok(Some(true)) {
+                                    backend.emit_models_changed();
+                                }
+                            }
+                        });
+                    }
+                }
+                Ok(result)
             }
             "fetch_provider_models" => {
                 let p = a.first().cloned().unwrap_or(json!({}));
@@ -252,6 +272,9 @@ impl Backend {
             "open_hosts_file" => {
                 let root = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
                 let path = PathBuf::from(root).join("System32/drivers/etc/hosts");
+                if !path.is_file() {
+                    return Err(format!("hosts 文件不存在：{}", path.display()));
+                }
                 std::process::Command::new("notepad.exe")
                     .arg(&path)
                     .spawn()
@@ -265,7 +288,7 @@ impl Backend {
                 json!({"ok":true,"files":rfd::FileDialog::new().pick_files().unwrap_or_default().iter().map(|p|p.to_string_lossy().into_owned()).collect::<Vec<_>>()}),
             ),
             "zmodem_pick_directory" => Ok(
-                json!({"ok":true,"path":rfd::FileDialog::new().set_directory(if s(a,0).is_empty(){default_download_dir()}else{s(a,0).to_owned()}).pick_folder().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default()}),
+                json!({"ok":true,"path":rfd::FileDialog::new().set_directory(if s(a,0).is_empty(){default_download_dir()}else{PathBuf::from(s(a,0))}).pick_folder().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default()}),
             ),
             _ => {
                 if let Some(v) = self.agent.dispatch(m, a) {
@@ -290,6 +313,36 @@ impl Backend {
         );
         v
     }
+    fn emit_models_changed(&self) {
+        self.events.lock().unwrap().push_back(json!({"type":"models_changed"}));
+    }
+    fn sync_provider_catalogue(&self, id: &str, only_if_empty: bool) -> Result<Option<bool>, String> {
+        let (provider, key) = {
+            let store = self.store.lock().unwrap();
+            let Some(provider) = saved_provider(&store, id) else { return Ok(None) };
+            if only_if_empty && !empty_model_catalogue(provider) {
+                return Ok(None);
+            }
+            (provider.clone(), store.provider_key(id)?)
+        };
+        let base = provider["baseUrl"].as_str().unwrap_or_default();
+        if !base.starts_with("http://") && (!base.starts_with("https://") || key.is_empty()) {
+            return Ok(None);
+        }
+        self.sync_attempts.lock().unwrap().insert(id.to_owned(), crate::updater::now());
+        let response = agent::fetch_models(base, &key);
+        if response["ok"] != true {
+            return Err(response["message"].as_str().unwrap_or("获取模型失败").to_owned());
+        }
+        let mut store = self.store.lock().unwrap();
+        if !saved_provider(&store, id).is_some_and(|p| {
+            p["baseUrl"] == provider["baseUrl"] && p["apiKey"] == provider["apiKey"]
+                && (!only_if_empty || empty_model_catalogue(p))
+        }) {
+            return Ok(None);
+        }
+        store.sync_provider_models(id, &response["models"], None).map(Some)
+    }
     pub fn sync_models(&self, force: bool) -> Value {
         let _sync = self.sync_lock.lock().unwrap();
         let (providers, hours) = {
@@ -304,7 +357,6 @@ impl Backend {
         let mut failed = vec![];
         for p in providers {
             let id = p["id"].as_str().unwrap_or("");
-            let base = p["baseUrl"].as_str().unwrap_or("");
             let last_attempt = self
                 .sync_attempts
                 .lock()
@@ -320,41 +372,17 @@ impl Backend {
             {
                 continue;
             }
-            let key = self
-                .store
-                .lock()
-                .unwrap()
-                .provider_key(id)
-                .unwrap_or_default();
-            if base.starts_with("https://") && key.is_empty() {
-                continue;
-            }
-            self.sync_attempts
-                .lock()
-                .unwrap()
-                .insert(id.to_owned(), crate::updater::now());
-            let v = agent::fetch_models(base, &key);
-            if v["ok"] == true {
-                let result =
-                    self.store
-                        .lock()
-                        .unwrap()
-                        .sync_provider_models(id, &v["models"], None);
-                if let Ok(c) = result {
+            match self.sync_provider_catalogue(id, false) {
+                Ok(Some(updated)) => {
                     synced += 1;
-                    if c {
-                        changed += 1;
-                    }
+                    changed += usize::from(updated);
                 }
-            } else {
-                failed.push(json!({"provider":p["name"],"message":v["message"]}));
+                Ok(None) => {}
+                Err(message) => failed.push(json!({"provider":p["name"],"message":message})),
             }
         }
         if changed > 0 {
-            self.events
-                .lock()
-                .unwrap()
-                .push_back(json!({"type":"models_changed"}));
+            self.emit_models_changed();
         }
         let mut v = self.store.lock().unwrap().public_state();
         v["ok"] = json!(true);
@@ -387,13 +415,11 @@ impl Backend {
         });
     }
 }
-pub fn default_download_dir() -> String {
-    std::env::var("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("Downloads/yhShell")
-        .to_string_lossy()
-        .into_owned()
+fn saved_provider<'a>(store: &'a Store, id: &str) -> Option<&'a Value> {
+    store.data["providers"].as_array()?.iter().find(|p| p["id"] == id)
+}
+fn empty_model_catalogue(provider: &Value) -> bool {
+    ["models", "modelOptions"].iter().all(|&key| provider[key].as_array().is_none_or(Vec::is_empty))
 }
 fn open_path(p: &str) -> Result<(), String> {
     std::process::Command::new("explorer.exe")

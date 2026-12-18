@@ -23,6 +23,11 @@ try {
     await page.keyboard.up('Shift');
     await page.keyboard.up('Control');
   };
+  const plainChord = async key => {
+    await page.keyboard.down('Control');
+    await page.keyboard.press(key);
+    await page.keyboard.up('Control');
+  };
   const terminalFocus = () => page.evaluate(() => {
     window.__yhState.sessions.get(window.__yhState.activeId).term.focus();
     window.__yhMockWrites.length = 0;
@@ -31,9 +36,9 @@ try {
   const writes = () => page.evaluate(() => window.__yhMockWrites.map(w => w.data));
   const visible = id => page.$eval(`#${id}`, n => !n.classList.contains('hidden'));
 
-  // Seed the real browser clipboard through a trusted copy shortcut. Mock only
-  // readText (used by the app's custom paste), leaving native paste enabled so
-  // this catches a shortcut that accidentally takes both clipboard paths.
+  // Seed the real browser clipboard through a trusted copy shortcut. Mock the
+  // app clipboard calls, leaving native paste enabled so this catches a
+  // shortcut that accidentally takes both clipboard paths.
   const clipboardText = '/etc/profile.d/colorls.sh';
   await page.evaluate(text => {
     const source = document.createElement('textarea');
@@ -50,26 +55,36 @@ try {
         return text;
       },
     });
+    window.__yhClipboardWrites = [];
+    Object.defineProperty(navigator.clipboard, 'writeText', {
+      configurable: true,
+      value: async value => { window.__yhClipboardWrites.push(value); },
+    });
   }, clipboardText);
-  await page.keyboard.down('Control');
-  await page.keyboard.press('KeyC');
-  await page.keyboard.up('Control');
+  await plainChord('KeyC');
   await page.evaluate(() => document.querySelector('#clipboard-source').remove());
   // Observe the event after xterm handles it: returning false from its custom
   // handler alone does not cancel Chromium's native clipboard action.
   await page.evaluate(() => {
-    window.__yhPasteKeyCanceled = [];
+    window.__yhPasteKeys = [];
     document.addEventListener('keydown', event => {
-      if (event.ctrlKey && event.shiftKey && event.code === 'KeyV') {
-        window.__yhPasteKeyCanceled.push(event.defaultPrevented);
+      if (event.ctrlKey && event.code === 'KeyV') {
+        window.__yhPasteKeys.push({ shift: event.shiftKey, canceled: event.defaultPrevented });
       }
     });
   });
   await terminalFocus();
+  await plainChord('KeyV');
+  assert.deepEqual(await writes(), [clipboardText], 'Ctrl+V must paste exactly once');
+  assert.deepEqual(await page.evaluate(() => window.__yhPasteKeys), [{ shift: false, canceled: true }]);
+  assert.equal(await page.evaluate(() => window.__yhClipboardReads), 1);
+
+  await page.evaluate(() => { window.__yhPasteKeys.length = 0; });
+  await terminalFocus();
   await chord('KeyV');
   assert.deepEqual(await writes(), [clipboardText], 'Ctrl+Shift+V must paste exactly once');
-  assert.deepEqual(await page.evaluate(() => window.__yhPasteKeyCanceled), [true]);
-  assert.equal(await page.evaluate(() => window.__yhClipboardReads), 1);
+  assert.deepEqual(await page.evaluate(() => window.__yhPasteKeys), [{ shift: true, canceled: true }]);
+  assert.equal(await page.evaluate(() => window.__yhClipboardReads), 2);
 
   // Native paste events remain available, without reading through the app.
   await terminalFocus();
@@ -81,7 +96,7 @@ try {
     }));
   }, clipboardText);
   assert.deepEqual(await writes(), [clipboardText], 'native paste must still paste once');
-  assert.equal(await page.evaluate(() => window.__yhClipboardReads), 1);
+  assert.equal(await page.evaluate(() => window.__yhClipboardReads), 2);
 
   await terminalFocus();
   await page.click('.terminal-host', { button: 'right' });
@@ -170,15 +185,54 @@ try {
   await page.keyboard.press('Escape');
   assert.equal(await visible('snippet-palette'), false);
   assert.equal(await inTerminal(), true);
-  await page.keyboard.down('Control');
-  await page.keyboard.press('c');
-  await page.keyboard.up('Control');
+  await terminalFocus();
+  const selectedText = await page.evaluate(() => {
+    const term = window.__yhState.sessions.get(window.__yhState.activeId).term;
+    term.selectAll();
+    return term.getSelection();
+  });
+  assert.ok(selectedText, 'test setup must select terminal text');
+  await plainChord('KeyC');
+  assert.deepEqual(await writes(), [], 'Ctrl+C with terminal selection must not send SIGINT');
+  assert.deepEqual(await page.evaluate(() => window.__yhClipboardWrites), [selectedText]);
+  await page.evaluate(() => {
+    const term = window.__yhState.sessions.get(window.__yhState.activeId).term;
+    term.clearSelection();
+    term.focus();
+  });
+  await plainChord('c');
   assert.deepEqual(await writes(), ['\x03']);
+
+  const offscreenText = await page.evaluate(async () => {
+    const term = window.__yhState.sessions.get(window.__yhState.activeId).term;
+    await new Promise(resolve => term.write('scrollback selection\r\n'.repeat(80), resolve));
+    term.scrollToTop();
+    term.select(0, 0, 8);
+    term.scrollToBottom();
+    const position = term.getSelectionPosition();
+    if (!position || position.end.y >= term.buffer.active.viewportY) return '';
+    return term.getSelection();
+  });
+  assert.ok(offscreenText, 'test setup must leave a selection above the viewport');
+  await terminalFocus();
+  await plainChord('KeyC');
+  assert.deepEqual(await writes(), ['\x03'], 'Ctrl+C must interrupt with an offscreen selection');
+  assert.deepEqual(await page.evaluate(() => window.__yhClipboardWrites), [selectedText]);
+  await page.evaluate(() => {
+    const term = window.__yhState.sessions.get(window.__yhState.activeId).term;
+    term.select(0, 0, 8);
+  });
+  await chord('KeyC');
+  assert.deepEqual(await writes(), ['\x03'], 'Ctrl+Shift+C must not send another interrupt');
+  assert.deepEqual(await page.evaluate(() => window.__yhClipboardWrites), [selectedText, offscreenText]);
+  await page.evaluate(() => window.__yhState.sessions.get(window.__yhState.activeId).term.clearSelection());
 
   const healthyId = await page.evaluate(() => {
     const api = window.pywebview.api;
-    const poll = api.poll;
-    const close = api.close_session;
+    const { connect, poll, close_session: close, reconnect_session: reconnect } = api;
+    window.restoreMockConnection = () => Object.assign(api, {
+      connect, poll, close_session: close, reconnect_session: reconnect,
+    });
     let failed;
     let attempts = 0;
     api.connect = async () => {
@@ -228,8 +282,66 @@ try {
   assert.equal(await page.$('#tabs [data-gid="failed"]'), null);
   assert.deepEqual(await page.evaluate(() => [...window.__yhState.sessions.keys()]), [healthyId]);
   assert.equal(await visible('confirm-modal'), false);
+  await page.evaluate(() => window.restoreMockConnection());
+
+  // Simulate minimize/restore resetting xterm's viewport while the window is blurred.
+  for (const line of [null, 40]) {
+    await page.evaluate(async position => {
+      const { sessions, activeId } = window.__yhState;
+      const { term } = sessions.get(activeId);
+      if (position === null) {
+        await new Promise(resolve => term.write('scrollback line\r\n'.repeat(300), resolve));
+        term.scrollToBottom();
+      } else {
+        term.scrollToLine(position);
+      }
+      window.dispatchEvent(new Event('blur'));
+      term.scrollToTop();
+      window.dispatchEvent(new Event('focus'));
+    }, line);
+    await page.waitForFunction(() => {
+      const { sessions, activeId } = window.__yhState;
+      return !sessions.get(activeId).pendingScroll;
+    });
+    const { viewportY, baseY } = await page.evaluate(() => {
+      const { sessions, activeId } = window.__yhState;
+      const buffer = sessions.get(activeId).term.buffer.active;
+      return { viewportY: buffer.viewportY, baseY: buffer.baseY };
+    });
+    assert.ok(baseY > 100, 'test setup must have scrollback');
+    assert.equal(viewportY, line ?? baseY, 'window focus must restore the previous viewport');
+  }
+
+  // Drag a background workspace past the last tab without activating it.
+  for (const index of [2, 3]) {
+    await page.click('#side-nav [data-view="hosts"]');
+    await page.click(`#host-cards .host-card:nth-child(${index}) [data-act="connect"]`);
+  }
+  await page.waitForFunction(() => window.__yhState.sessions.size === 3
+    && [...window.__yhState.sessions.values()].every(s => s.status === 'connected'));
+  const tabOrder = () => page.$$eval('#tabs .tab', tabs => tabs.map(tab => tab.dataset.gid));
+  const activeTab = () => page.evaluate(() => window.__yhState.activeTabId);
+  const [first, second, last] = await tabOrder();
+  assert.equal(await activeTab(), last);
+  const [start, , end] = await page.$$eval('#tabs .tab', tabs => tabs.map(tab => {
+    const { left, right, top, width, height } = tab.getBoundingClientRect();
+    return { x: left + width / 2, y: top + height / 2, right };
+  }));
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.right + 2, start.y, { steps: 8 });
+  assert.equal(await page.$eval('#tabs .tab-placeholder', tab => tab.dataset.gid), first);
+  assert.ok(await page.$('.tab-ghost'));
+  await page.mouse.up();
+  await page.waitForFunction(() => !document.querySelector('.tab-ghost, .tab-placeholder'));
+  assert.deepEqual(await tabOrder(), [second, last, first]);
+  assert.equal(await activeTab(), last, 'drag must not activate the moved workspace');
+  await page.click(`#tabs .tab[data-gid="${first}"] .tab-label`);
+  assert.equal(await activeTab(), first, 'click must still activate the moved workspace');
+  assert.deepEqual(await tabOrder(), [second, last, first]);
+
   assert.deepEqual(await page.evaluate(() => window.__yhErrors), []);
-  console.log('PASS keyboard UI: single shortcut/native/context-menu paste, confirmation isolation, cancel/escape, focus containment/restoration, modal shortcuts, nested dialogs, palette and shell Ctrl+C');
+  console.log('PASS keyboard and terminal UI: clipboard shortcuts, modal isolation and focus, connection recovery, scroll restoration and workspace dragging');
 } finally {
   await browser.close();
 }

@@ -4,16 +4,12 @@ Unicode true
 
 Name "yhShell-Rust"
 OutFile "${OUTPUT_FILE}"
-InstallDir "$LOCALAPPDATA\Programs\yhShell-Rust"
-InstallDirRegKey HKCU "Software\yhShell-Rust" "InstallDir"
-RequestExecutionLevel user
+RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
 !define MUI_ICON "${PROJECT_DIR}\web\assets\Shell.ico"
 !define MUI_UNICON "${PROJECT_DIR}\web\assets\Shell.ico"
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\yhShell-Rust.exe"
-!define MUI_FINISHPAGE_RUN_NOTCHECKED
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
@@ -30,12 +26,19 @@ Function .onInit
         Abort
     ${EndIf}
     SetRegView 64
-    SetShellVarContext current
+    SetShellVarContext all
+    ; Keep an explicit /D override. Only reuse a previous machine-wide install.
+    ${If} $INSTDIR == ""
+        ReadRegStr $INSTDIR HKLM "Software\yhShell-Rust" "InstallDir"
+        ${If} $INSTDIR == ""
+            StrCpy $INSTDIR "$PROGRAMFILES64\yhShell-Rust"
+        ${EndIf}
+    ${EndIf}
 FunctionEnd
 
 Function un.onInit
     SetRegView 64
-    SetShellVarContext current
+    SetShellVarContext all
 FunctionEnd
 
 Section "yhShell-Rust (required)" SecApp
@@ -51,15 +54,15 @@ Section "yhShell-Rust (required)" SecApp
     CreateDirectory "$SMPROGRAMS\yhShell-Rust"
     CreateShortcut "$SMPROGRAMS\yhShell-Rust\yhShell-Rust.lnk" "$INSTDIR\yhShell-Rust.exe"
     CreateShortcut "$SMPROGRAMS\yhShell-Rust\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
-    WriteRegStr HKCU "Software\yhShell-Rust" "InstallDir" "$INSTDIR"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "DisplayName" "yhShell-Rust"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "DisplayVersion" "${VERSION}"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "DisplayIcon" "$INSTDIR\yhShell-Rust.exe"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "InstallLocation" "$INSTDIR"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "URLInfoAbout" "https://github.com/5YHao/yhShell-Rust"
-    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "NoModify" 1
-    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "NoRepair" 1
+    WriteRegStr HKLM "Software\yhShell-Rust" "InstallDir" "$INSTDIR"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "DisplayName" "yhShell-Rust"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "DisplayVersion" "${VERSION}"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "DisplayIcon" "$INSTDIR\yhShell-Rust.exe"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "URLInfoAbout" "https://github.com/5YHao/yhShell-Rust"
+    WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "NoModify" 1
+    WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust" "NoRepair" 1
 SectionEnd
 
 Section "Desktop shortcut" SecDesktop
@@ -79,6 +82,6 @@ Section "Uninstall"
     Delete "$SMPROGRAMS\yhShell-Rust\yhShell-Rust.lnk"
     Delete "$SMPROGRAMS\yhShell-Rust\Uninstall.lnk"
     RMDir "$SMPROGRAMS\yhShell-Rust"
-    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust"
-    DeleteRegKey HKCU "Software\yhShell-Rust"
+    DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\yhShell-Rust"
+    DeleteRegKey HKLM "Software\yhShell-Rust"
 SectionEnd

@@ -72,7 +72,15 @@ class Handler(BaseHTTPRequestHandler):
         messages = payload.get("messages") or []
         stream = bool(payload.get("stream"))
         has_tool_result = any(message.get("role") == "tool" for message in messages)
+        last_user = next((message.get("content") for message in reversed(messages) if message.get("role") == "user"), "")
+        if stream and last_user == "integration:blocked":
+            self.server.blocked_model_requests.put(payload)
+            self.server.release_blocked_model.wait(timeout=20)
         if not stream:
+            content = "pong"
+            if len(messages) == 2 and str(messages[0].get("content", "")).startswith("独立审核终端命令"):
+                self.server.review_requests.put(payload)
+                content = self.server.review_responses.get(timeout=5)
             body = json.dumps(
                 {
                     "id": "chatcmpl-yhtest",
@@ -81,7 +89,7 @@ class Handler(BaseHTTPRequestHandler):
                     "choices": [
                         {
                             "index": 0,
-                            "message": {"role": "assistant", "content": "pong"},
+                            "message": {"role": "assistant", "content": content},
                             "finish_reason": "stop",
                         }
                     ],
@@ -147,7 +155,7 @@ class Handler(BaseHTTPRequestHandler):
                 write(sse(chunk({"content": "\n暂时不需要清理。"})))
                 write(sse(chunk({}, finish="stop")))
             write(b"data: [DONE]\n\n")
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
 

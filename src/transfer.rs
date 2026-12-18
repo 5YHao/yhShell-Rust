@@ -74,28 +74,40 @@ impl ZmodemTransfer {
         let t = this.clone();
         thread::spawn(move || {
             let result = t.run(settings);
+            if result.is_err() {
+                t.link.abort();
+            }
             let mut s = t.inner.0.lock().unwrap();
-            let phase = if s.cancelled {
-                "cancelled"
-            } else if result.is_err() {
-                "error"
+            let error = match result {
+                Err(e) => Some(e),
+                Ok(skipped) if !skipped.is_empty() => Some(format!(
+                    "远端跳过了 {} 个文件：{}。请检查远端当前目录是否可写、是否已有同名文件",
+                    skipped.len(),
+                    skipped.join("、")
+                )),
+                Ok(_) => None,
+            };
+            let (phase, message) = if s.cancelled {
+                ("cancelled", "已取消 ZMODEM 传输")
+            } else if error.is_some() {
+                ("error", "ZMODEM 传输失败")
             } else {
-                "done"
+                s.snapshot["percent"] = json!(100);
+                ("done", "传输完成")
             };
             s.snapshot["phase"] = json!(phase);
+            s.snapshot["message"] = json!(message);
             s.snapshot["finishedAt"] = json!(now());
             s.snapshot["confirm"] = json!(false);
-            if let Err(e) = result {
+            if let Some(e) = error {
                 s.snapshot["error"] = json!(e);
-            } else {
-                s.snapshot["message"] = json!("传输完成");
-                s.snapshot["percent"] = json!(100);
             }
             s.finished = true;
+            t.inner.1.notify_all();
         });
         this
     }
-    fn run(&self, settings: Value) -> Result<(), String> {
+    fn run(&self, settings: Value) -> Result<Vec<String>, String> {
         let mut codec = Codec::new(self.link.clone());
         let h = codec.header(15)?;
         let direction = match h.frame {
@@ -103,12 +115,12 @@ impl ZmodemTransfer {
             1 => "upload",
             _ => return Err("意外的 ZMODEM 握手帧".into()),
         };
-        let directory = settings["downloadDir"]
+        let directory = settings["zmodemDownloadDir"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(default_download_dir);
-        let prompt = direction == "upload" || settings["confirm"].as_bool().unwrap_or(false);
+        let prompt = direction == "upload" || settings["zmodemConfirm"].as_bool().unwrap_or(false);
         let options = {
             let (m, c) = &*self.inner;
             let mut s = m.lock().unwrap();
@@ -116,13 +128,12 @@ impl ZmodemTransfer {
             s.snapshot["directory"] = json!(directory);
             s.snapshot["phase"] = json!(if prompt { "prompt" } else { "starting" });
             s.snapshot["confirm"] = json!(prompt);
+            c.notify_all();
             if prompt {
                 let deadline = std::time::Instant::now() + Duration::from_secs(120);
                 while s.options.is_none() && !s.cancelled {
                     let d = deadline.saturating_duration_since(std::time::Instant::now());
                     if d.is_zero() {
-                        drop(s);
-                        self.link.cancel();
                         return Err("等待确认超时，已取消".into());
                     }
                     s = c.wait_timeout(s, d).unwrap().0;
@@ -147,9 +158,10 @@ impl ZmodemTransfer {
             zmodem::receive(
                 &mut codec,
                 &dir,
-                settings["overwrite"].as_bool().unwrap_or(false),
+                settings["zmodemOverwrite"].as_bool().unwrap_or(false),
                 callback,
-            )
+            )?;
+            Ok(Vec::new())
         } else {
             let paths = options["files"]
                 .as_array()
@@ -163,7 +175,6 @@ impl ZmodemTransfer {
                 })
                 .unwrap_or_default();
             if paths.is_empty() {
-                self.link.cancel();
                 return Err("没有选择要发送的文件".into());
             }
             self.inner.0.lock().unwrap().snapshot["totalBytes"] = json!(
@@ -227,8 +238,97 @@ impl ZmodemTransfer {
     }
     pub fn cancel(&self) {
         let (m, c) = &*self.inner;
-        m.lock().unwrap().cancelled = true;
-        c.notify_all();
+        let mut s = m.lock().unwrap();
+        if s.finished || s.cancelled {
+            return;
+        }
+        s.cancelled = true;
         self.link.cancel();
+        c.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_uses_saved_directory_confirmation_and_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("report.txt");
+        let directory = root.path().join("custom downloads");
+        std::fs::create_dir(&directory).unwrap();
+        let target = directory.join("report.txt");
+        std::fs::write(&source, b"new report").unwrap();
+        std::fs::write(&target, b"old report").unwrap();
+
+        let slot: Arc<Mutex<Option<Link>>> = Arc::new(Mutex::new(None));
+        let link = Link::new({
+            let slot = slot.clone();
+            move |bytes| {
+                slot.lock().unwrap().as_ref().unwrap().feed(&bytes);
+                Ok(())
+            }
+        });
+        let peer = Link::new({
+            let link = link.clone();
+            move |bytes| {
+                link.feed(&bytes);
+                Ok(())
+            }
+        });
+        *slot.lock().unwrap() = Some(peer.clone());
+        let mut sender = Codec::new(peer);
+        sender.hex(0, [0; 4]).unwrap();
+        let transfer = ZmodemTransfer::start(link, json!({
+            "zmodemDownloadDir": directory,
+            "zmodemConfirm": true,
+            "zmodemOverwrite": true,
+        }));
+        let (m, c) = &*transfer.inner;
+        let (state, _) = c.wait_timeout_while(m.lock().unwrap(), Duration::from_secs(3), |s| {
+            !s.finished && s.snapshot["direction"] == ""
+        }).unwrap();
+        assert_eq!(state.snapshot["phase"], "prompt");
+        assert_eq!(state.snapshot["directory"], json!(directory));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old report");
+        drop(state);
+
+        assert!(transfer.accept(json!({})));
+        let init = sender.header(3).unwrap();
+        assert!(zmodem::send(&mut sender, init, &[source], |_| {}).unwrap().is_empty());
+        let (state, _) = c.wait_timeout_while(m.lock().unwrap(), Duration::from_secs(3), |s| !s.finished).unwrap();
+        assert_eq!(state.snapshot["phase"], "done");
+        assert_eq!(std::fs::read(target).unwrap(), b"new report");
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn protocol_error_sends_abort_before_releasing_terminal() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let output = written.clone();
+        let link = Link::new(move |bytes| {
+            output.lock().unwrap().extend(bytes);
+            Ok(())
+        });
+        let peer = Link::new({
+            let link = link.clone();
+            move |bytes| {
+                link.feed(&bytes);
+                Ok(())
+            }
+        });
+        Codec::new(peer).hex(8, [0; 4]).unwrap();
+        let transfer = ZmodemTransfer::start(link, json!({}));
+        let (m, c) = &*transfer.inner;
+        let (state, _) = c
+            .wait_timeout_while(m.lock().unwrap(), Duration::from_secs(3), |s| !s.finished)
+            .unwrap();
+        assert!(state.finished);
+        assert_eq!(state.snapshot["phase"], "error");
+        assert_eq!(state.snapshot["error"], "意外的 ZMODEM 握手帧");
+        drop(state);
+        transfer.cancel();
+        assert_eq!(*written.lock().unwrap(), zmodem::ABORT);
     }
 }
